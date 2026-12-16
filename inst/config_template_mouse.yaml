@@ -20,6 +20,8 @@ pipeline:
 # column in sample_table.tsv (blank cell = use the setting below).
 #   auto      - inspect the folder and pick one of the formats below
 #   alevin    - salmon alevin       (<folder>/alevin/quants_mat.gz)
+#   alevin_fry- piscem + alevin-fry (<folder>/quant/alevin/quants_mat.mtx; needs gene_annotation.tsv
+#               for symbols, see alevin_fry_usa / gene_annotation below)
 #   10x       - Cell Ranger MEX     (<folder>/outs/filtered_feature_bc_matrix/)
 #   10x_h5    - Cell Ranger HDF5    (<folder>/outs/*.h5, or a bare *.h5 file)
 #   starsolo  - STARsolo            (<folder>/Solo.out/<starsolo_feature>/{filtered,raw}/)
@@ -28,6 +30,9 @@ pipeline:
 input:
   format:             "auto"
   starsolo_feature:   "Gene"    # Gene | GeneFull | Velocyto
+  alevin_fry_usa:     "scRNA"   # splici/USA matrices: scRNA = spliced+ambiguous | snRNA = +unspliced | spliced
+  gene_annotation:    ~         # alevin-fry only: Ensembl ID -> symbol TSV (GENEID, GENENAME); ~ = search
+                                # <folder>/, data_dir/ and its parent for gene_annotation.tsv
   h5ad_raw_slot:      "auto"    # auto | layers:counts | raw | X
   save_raw_matrix:    true
   raw_matrix_format:  "mtx"     # mtx | h5 -> results_dir/<comparison_group>/RawMatrix/<folder_id>/

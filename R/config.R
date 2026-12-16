@@ -140,10 +140,11 @@ load_pipeline_config <- function(base_config_path, override_config_path = NULL) 
   cfg$species$gene_removal_pattern <- cfg$species$gene_removal_pattern %||% "^(mt-|Rps|Rpl|Rrn|Rn|Hb|Gm).*|.*Rik$"
   cfg$species$genes_to_remove      <- cfg$species$genes_to_remove      %||% c()
 
-  # Input format: auto | alevin | 10x | 10x_h5 | starsolo | h5ad | mtx.
+  # Input format: auto | alevin | alevin_fry | 10x | 10x_h5 | starsolo | h5ad | mtx.
   # See .load_counts() and export_raw_matrix() in processing.R.
   cfg$input$format            <- cfg$input$format            %||% "auto"
   cfg$input$starsolo_feature  <- cfg$input$starsolo_feature  %||% "Gene"
+  cfg$input$alevin_fry_usa    <- cfg$input$alevin_fry_usa    %||% "scRNA"
   cfg$input$h5ad_raw_slot     <- cfg$input$h5ad_raw_slot     %||% "auto"
   cfg$input$save_raw_matrix   <- cfg$input$save_raw_matrix   %||% TRUE
   cfg$input$raw_matrix_format <- cfg$input$raw_matrix_format %||% "mtx"

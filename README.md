@@ -23,7 +23,7 @@ Species currently supported: **Human** and **Mouse**.
 ## Key Features
 
 - **Automated Workflow**: Processes multiple samples and comparison groups in a single run.
-- **Flexible Input**: Supports both 10X Genomics (Cell Ranger) and Alevin output formats.
+- **Flexible Input**: Supports 10X Genomics (Cell Ranger), salmon Alevin and piscem + alevin-fry (`<sample>/quant/alevin/quants_mat.mtx`) output formats.
 - **Comprehensive QC**: Automated filtering based on mitochondrial content, feature counts, and doublet detection.
 - **Cell Type Annotation**: Integrated SingleR support with customizable reference datasets.
 - **Pathway Analysis**: Optional per-cell pathway scoring with `escape`, plus ranked MSigDB Hallmark GSEA from replicate-level edgeR pseudobulk statistics.
@@ -530,4 +530,4 @@ reference data and the Bioconductor stack and is run on your own data.
 
 ## License
 
-This project is licensed under the [GNU General Public License v3.0](LICENSE).
+This project is licensed under the [GNU General Public License v3.0](LICENSE).

@@ -614,6 +614,8 @@ run_sparks_targets <- function(base_config_path, override_config_path = NULL,
   paths <- list.files(sample_dir, recursive = TRUE, full.names = TRUE,
                       all.files = FALSE, include.dirs = FALSE)
   paths <- paths[file.info(paths)$isdir %in% FALSE]
+  # alevin-fry / piscem intermediates (several GB per sample) are never read.
+  paths <- paths[!grepl("\\.(rad|chunkidx)$", paths)]
   if (!length(paths)) {
     stop("No sample input files found under: ", sample_dir, call. = FALSE)
   }
@@ -1940,4 +1942,4 @@ sparks_app <- function(...) {
     })
   }
   shiny::shinyApp(ui, server, ...)
-}
+}

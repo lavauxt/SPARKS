@@ -1,8 +1,8 @@
 #' Detect the quantification format of a sample folder
 #'
 #' Looks for the on-disk layout of each supported format, in order:
-#' AnnData (.h5ad) > Alevin > Cell Ranger MEX > Cell Ranger HDF5 > STARsolo >
-#' a bare MatrixMarket triplet.
+#' AnnData (.h5ad) > Alevin > alevin-fry > Cell Ranger MEX > Cell Ranger HDF5 >
+#' STARsolo > a bare MatrixMarket triplet.
 #' @param sample_dir Character. Path to one sample's folder.
 #' @return Character format code, or NA if nothing recognizable was found.
 #' @keywords internal
@@ -12,6 +12,9 @@
   }
   if (file.exists(file.path(sample_dir, "alevin", "quants_mat.gz"))) {
     return("alevin")
+  }
+  if (!is.null(.find_alevin_fry_matrix(sample_dir))) {
+    return("alevin_fry")
   }
   if (dir.exists(file.path(sample_dir, "outs", "filtered_feature_bc_matrix"))) {
     return("10x")
@@ -27,6 +30,144 @@
     return("mtx")
   }
   NA_character_
+}
+
+#' Locate the quants_mat.mtx written by alevin-fry
+#'
+#' \code{alevin-fry quant} writes \code{quants_mat.mtx} (cells x features),
+#' \code{quants_mat_rows.txt} (barcodes) and \code{quants_mat_cols.txt}
+#' (features) into its output directory, under an \code{alevin/} sub-folder in
+#' recent versions. The salmon R package's per-sample layout is
+#' \code{<sample>/quant/alevin/}; the other candidates cover the same files copied
+#' or moved up one or two levels.
+#' @param sample_dir Character. Path to one sample's folder.
+#' @return Path to quants_mat.mtx, or NULL.
+#' @keywords internal
+.find_alevin_fry_matrix <- function(sample_dir) {
+  cands <- c(file.path(sample_dir, "quant", "alevin", "quants_mat.mtx"),
+             file.path(sample_dir, "alevin", "quants_mat.mtx"),
+             file.path(sample_dir, "quant", "quants_mat.mtx"),
+             file.path(sample_dir, "quants_mat.mtx"))
+  hit <- cands[file.exists(cands)]
+  if (length(hit)) hit[[1L]] else NULL
+}
+
+#' Locate the Ensembl ID -> gene symbol table written by the salmon package
+#'
+#' alevin-fry matrices are keyed by Ensembl gene ID. The salmon package writes
+#' \code{gene_annotation.tsv} (GENEID, GENENAME, GENEBIOTYPE) next to the
+#' single-cell results (see \code{salmon::ensdb_gene_table()}). An explicit
+#' \code{input$gene_annotation} wins; otherwise the sample folder, the data
+#' directory and its parent are searched.
+#' @keywords internal
+.find_gene_annotation <- function(sample_dir, data_path, cfg = NULL) {
+  explicit <- cfg$input$gene_annotation
+  if (is.character(explicit) && length(explicit) == 1L && nzchar(explicit)) {
+    if (!file.exists(explicit)) {
+      stop("input$gene_annotation not found: ", explicit, call. = FALSE)
+    }
+    return(explicit)
+  }
+  cands <- c(file.path(sample_dir, "gene_annotation.tsv"),
+             file.path(data_path, "gene_annotation.tsv"),
+             file.path(dirname(data_path), "gene_annotation.tsv"))
+  hit <- cands[file.exists(cands)]
+  if (length(hit)) hit[[1L]] else NA_character_
+}
+
+#' Read the count matrix written by alevin-fry (piscem + alevin-fry)
+#'
+#' Reads \code{quants_mat.mtx} with its \code{_rows.txt} / \code{_cols.txt},
+#' returns genes x cells, collapses the spliced / unspliced / ambiguous (USA)
+#' features produced by a splici reference to one row per gene, and renames the
+#' Ensembl IDs to gene symbols with the table from \code{.find_gene_annotation()}.
+#' @param sample_dir Character. Path to one sample's folder.
+#' @param data_path Character. Root data directory.
+#' @param cfg Named list or NULL. Uses \code{input$alevin_fry_usa}:
+#'   "scRNA" (default, spliced + ambiguous), "snRNA" (spliced + unspliced +
+#'   ambiguous) or "spliced" (spliced only). Ignored when the matrix is not USA.
+#' @return Sparse matrix, genes x cells.
+#' @keywords internal
+.load_alevin_fry <- function(sample_dir, data_path, cfg = NULL) {
+  f <- .find_alevin_fry_matrix(sample_dir)
+  if (is.null(f)) stop("quants_mat.mtx not found under ", sample_dir, call. = FALSE)
+  base <- sub("\\.mtx$", "", f)
+  rows_f <- paste0(base, "_rows.txt")
+  cols_f <- paste0(base, "_cols.txt")
+  if (!file.exists(rows_f) || !file.exists(cols_f)) {
+    stop("Missing ", basename(rows_f), " / ", basename(cols_f), " next to ", f, call. = FALSE)
+  }
+
+  m <- Matrix::readMM(f)                       # alevin-fry writes cells x features
+  barcodes <- readLines(rows_f, warn = FALSE)
+  features <- readLines(cols_f, warn = FALSE)
+  if (length(barcodes) != nrow(m) || length(features) != ncol(m)) {
+    stop("quants_mat dimensions do not match its rows/cols files in ", dirname(f), call. = FALSE)
+  }
+  m <- methods::as(Matrix::t(m), "CsparseMatrix")  # features x cells
+  dimnames(m) <- list(features, barcodes)
+
+  # USA mode (3-column t2g): features are `gene`, `gene-U`, `gene-A`.
+  usa <- cfg$input$alevin_fry_usa %||% "scRNA"
+  if (!usa %in% c("scRNA", "snRNA", "spliced")) {
+    stop("input$alevin_fry_usa must be one of scRNA, snRNA, spliced (got '", usa, "').",
+         call. = FALSE)
+  }
+  is_u <- grepl("-U$", features)
+  is_a <- grepl("-A$", features)
+  if (any(is_u) && sum(is_u) == sum(is_a)) {
+    s_idx <- which(!is_u & !is_a)
+    genes <- features[s_idx]
+    iu <- match(paste0(genes, "-U"), features)
+    ia <- match(paste0(genes, "-A"), features)
+    if (anyNA(iu) || anyNA(ia)) {
+      stop("Unspliced/ambiguous features do not pair up with the spliced ones in ",
+           basename(cols_f), call. = FALSE)
+    }
+    out <- m[s_idx, , drop = FALSE]
+    if (usa %in% c("scRNA", "snRNA")) {
+      a <- m[ia, , drop = FALSE]
+      rownames(a) <- genes
+      out <- out + a
+    }
+    if (identical(usa, "snRNA")) {
+      u <- m[iu, , drop = FALSE]
+      rownames(u) <- genes
+      out <- out + u
+    }
+    message("      -> USA matrix collapsed to ", length(genes), " genes (", usa, ")")
+    m <- out
+  }
+
+  # Ensembl ID -> symbol
+  ids <- sub("\\.[0-9]+$", "", rownames(m))
+  ann_f <- .find_gene_annotation(sample_dir, data_path, cfg)
+  if (is.na(ann_f)) {
+    if (any(grepl("^ENS[A-Z]*G[0-9]+$", ids))) {
+      stop("alevin-fry features are Ensembl IDs but no gene_annotation.tsv was found.\n",
+           "  Copy <results>/alevin/gene_annotation.tsv (written by salmon::alevin()) into '",
+           data_path, "', or set input$gene_annotation. To create it:\n",
+           "  salmon::ensdb_gene_table(\"EnsDb.Mmusculus.v110\", \"gene_annotation.tsv\")",
+           call. = FALSE)
+    }
+  } else {
+    ann <- utils::read.delim(ann_f, stringsAsFactors = FALSE, check.names = FALSE, quote = "")
+    if (!all(c("GENEID", "GENENAME") %in% colnames(ann))) {
+      stop(ann_f, " needs GENEID and GENENAME columns.", call. = FALSE)
+    }
+    sym <- ann$GENENAME[match(ids, sub("\\.[0-9]+$", "", ann$GENEID))]
+    miss <- is.na(sym) | !nzchar(sym)
+    if (all(miss)) {
+      warning("No feature of ", basename(dirname(f)), " matched GENEID in ", ann_f,
+              "; keeping the original feature names.", call. = FALSE)
+    } else {
+      message("      -> gene symbols from ", basename(ann_f), " (", sum(miss),
+              " of ", length(sym), " IDs without symbol kept as IDs)")
+      sym[miss] <- ids[miss]
+      rownames(m) <- sym
+    }
+  }
+  m
 }
 
 #' Read raw counts from an AnnData .h5ad file
@@ -323,7 +464,8 @@ export_raw_matrix <- function(cnts, out_dir, format = "mtx") {
 #' @param folder_id Character
 #' @param data_path Character. Root data directory
 #' @param format Character or NULL. "auto" (default when NULL) inspects the
-#'   folder; or force one of "alevin", "10x", "10x_h5", "starsolo", "h5ad", "mtx".
+#'   folder; or force one of "alevin", "alevin_fry", "10x", "10x_h5", "starsolo",
+#'   "h5ad", "mtx".
 #' @param cfg Named list or NULL. Full pipeline config, used for
 #'   \code{input$format} / \code{input$starsolo_feature} / \code{input$h5ad_raw_slot}.
 #' @return Raw count matrix (genes x cells), tagged with a "quant_format" attribute
@@ -339,6 +481,7 @@ export_raw_matrix <- function(cnts, out_dir, format = "mtx") {
     if (is.na(format)) {
       stop("No valid input found in: ", sample_dir,
            "\n  Tried Alevin:      ", alevin_path,
+           "\n  Tried alevin-fry:  ", file.path(sample_dir, "quant", "alevin", "quants_mat.mtx"),
            "\n  Tried Cell Ranger: ", tenx_path,
            "\n  Tried STARsolo:    ", file.path(sample_dir, "Solo.out"),
            "\n  Tried .h5ad / .h5 / bare matrix.mtx directly under: ", sample_dir,
@@ -351,6 +494,10 @@ export_raw_matrix <- function(cnts, out_dir, format = "mtx") {
     "alevin" = {
       message("   Input: Alevin  ", folder_id)
       tximport::tximport(files = alevin_path, type = "alevin")$counts
+    },
+    "alevin_fry" = {
+      message("   Input: alevin-fry  ", folder_id)
+      .load_alevin_fry(sample_dir, data_path, cfg)
     },
     "10x" = {
       message("   Input: Cell Ranger (MEX)  ", folder_id)
@@ -384,7 +531,7 @@ export_raw_matrix <- function(cnts, out_dir, format = "mtx") {
       .load_generic_mtx(sample_dir)
     },
     stop("Unknown quant_format '", format, "' for sample '", folder_id,
-         "'. Supported: auto, alevin, 10x, 10x_h5, starsolo, h5ad, mtx.")
+         "'. Supported: auto, alevin, alevin_fry, 10x, 10x_h5, starsolo, h5ad, mtx.")
   )
 
   if (is.list(cnts)) cnts <- cnts[["Gene Expression"]] %||% cnts[[1L]]
