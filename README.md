@@ -88,9 +88,14 @@ sparks_report("results", max_cells = 50000, embed_images = FALSE)
 It is **one file with no server, no network and no companion files**: its
 styles and script are embedded in the package code, plotly.js is inlined once
 from the installed `plotly` package, and the data are embedded as JSON. To open
-fast, only a small index is read at load time: each table, dataset and figure
-image sits in its own data block that is decoded the first time it is shown,
-images load as they scroll into view, and each tab is drawn when first opened.
+fast, only a small index (a few kB) is read at load time: each table, dataset,
+figure specification, figure image, the file list and the run information sit in
+their own data block that is decoded the first time it is shown. A tab is built
+when first opened and **each plot is drawn only once it scrolls into view**
+(plots in hidden tabs or far down a long tab cost nothing until you get there),
+so heavy tabs such as QC, Enrichment or Correlation open almost instantly even
+for large runs. Images load the same way, and nothing is dropped: every figure,
+table and control is still there, drawn on demand.
 Send it to a collaborator or open it from a shared drive.
 
 | Tab | What it shows |
@@ -516,8 +521,9 @@ devtools::test()                       # or testthat::test_local()
 ```
 
 The suite covers the results index, the plotly figure builders, the report
-(self-contained, valid JSON data block, one copy of plotly.js, capped tables,
-embedded images, fallback), the on-the-fly analyses and their targets store
+(self-contained, small JSON index plus lazily decoded data blocks, one copy of
+plotly.js, capped tables, embedded images, fallback, lazy plot drawing), the
+shared heatmap helpers, the on-the-fly analyses and their targets store
 (caching, error capture, history across sessions) and the explorer's server
 logic (`shiny::testServer`). It runs on the synthetic data of
 `sparks_demo_results()`, so it needs no dataset; tests skip when an optional

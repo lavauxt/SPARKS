@@ -737,6 +737,43 @@ prop_test_result <- tryCatch({
   invisible(NULL)
 }
 
+# Tile heatmap of a long-format correlation table (Gene_X, Gene_Y, Correlation)
+# with the value printed in every tile; shared by the global and per-group plots.
+.corr_heatmap_plot <- function(cor_df, title, subtitle) {
+  ggplot2::ggplot(cor_df, ggplot2::aes(x = Gene_Y, y = Gene_X, fill = Correlation)) +
+    ggplot2::geom_tile(color = "darkgray", linewidth = 0.6) +
+    ggplot2::geom_text(
+      ggplot2::aes(label = sprintf("%.2f", Correlation)),
+      size = 3.8,
+      color = "black"
+    ) +
+    ggplot2::scale_fill_gradient2(
+      low = "blue", mid = "white", high = "red", midpoint = 0,
+      limits = c(-1, 1), breaks = c(-1, -0.5, 0, 0.5, 1),
+      labels = c("-1.0", "-0.5", "0.0", "0.5", "1.0"),
+      guide = ggplot2::guide_colorbar(
+        title = "Corr", title.position = "top", title.hjust = 0.5,
+        barwidth = ggplot2::unit(0.45, "cm"), barheight = ggplot2::unit(4.2, "cm"),
+        ticks.colour = "white", ticks.linewidth = 0.8
+      )
+    ) +
+    ggplot2::coord_fixed() +
+    ggplot2::scale_y_discrete(limits = rev(unique(cor_df$Gene_X))) +
+    ggplot2::scale_x_discrete(limits = unique(cor_df$Gene_Y)) +
+    ggplot2::theme_minimal() +
+    ggplot2::labs(title = title, subtitle = subtitle, x = NULL, y = NULL) +
+    ggplot2::theme(
+      plot.title = ggplot2::element_text(face = "bold", size = 15, hjust = 0.5, margin = ggplot2::margin(b = 4)),
+      plot.subtitle = ggplot2::element_text(size = 11, hjust = 0.5, margin = ggplot2::margin(b = 12)),
+      axis.text.y = ggplot2::element_text(size = 11, color = "black"),
+      axis.text.x = ggplot2::element_text(angle = 90, vjust = 0.5, hjust = 1, size = 11, color = "black"),
+      panel.grid = ggplot2::element_blank(),
+      legend.title = ggplot2::element_text(size = 11, face = "bold"),
+      legend.text = ggplot2::element_text(size = 10),
+      legend.margin = ggplot2::margin(l = 12)
+    )
+}
+
 #' Compute gene-gene correlation matrices per group and condition, plus global
 #'
 #' This function computes pairwise correlations between two gene sets
@@ -877,42 +914,11 @@ run_gene_correlations <- function(seurat_obj,
     message("   -> Global correlation table saved: ", basename(global_tsv))
     
     tryCatch({
-      p_global <- ggplot2::ggplot(cor_global_df, ggplot2::aes(x = Gene_Y, y = Gene_X, fill = Correlation)) +
-        ggplot2::geom_tile(color = "darkgray", linewidth = 0.6) + 
-        ggplot2::geom_text(
-          ggplot2::aes(label = sprintf("%.2f", Correlation)), 
-          size = 3.8, 
-          color = "black"
-        ) +
-        ggplot2::scale_fill_gradient2(
-          low = "blue", mid = "white", high = "red", midpoint = 0,
-          limits = c(-1, 1), breaks = c(-1, -0.5, 0, 0.5, 1),
-          labels = c("-1.0", "-0.5", "0.0", "0.5", "1.0"),
-          guide = ggplot2::guide_colorbar(
-            title = "Corr", title.position = "top", title.hjust = 0.5,
-            barwidth = ggplot2::unit(0.45, "cm"), barheight = ggplot2::unit(4.2, "cm"),
-            ticks.colour = "white", ticks.linewidth = 0.8
-          )
-        ) +
-        ggplot2::coord_fixed() +
-        ggplot2::scale_y_discrete(limits = rev(unique(cor_global_df$Gene_X))) +
-        ggplot2::scale_x_discrete(limits = unique(cor_global_df$Gene_Y)) +
-        ggplot2::theme_minimal() +
-        ggplot2::labs(
-          title = paste0(toupper(method), " Correlation (Global)"),
-          subtitle = paste0("all cells (n=", length(all_cells), ")"),
-          x = NULL, y = NULL
-        ) +
-        ggplot2::theme(
-          plot.title = ggplot2::element_text(face = "bold", size = 15, hjust = 0.5, margin = ggplot2::margin(b = 4)),
-          plot.subtitle = ggplot2::element_text(size = 11, hjust = 0.5, margin = ggplot2::margin(b = 12)),
-          axis.text.y = ggplot2::element_text(size = 11, color = "black"),
-          axis.text.x = ggplot2::element_text(angle = 90, vjust = 0.5, hjust = 1, size = 11, color = "black"),
-          panel.grid = ggplot2::element_blank(),
-          legend.title = ggplot2::element_text(size = 11, face = "bold"),
-          legend.text = ggplot2::element_text(size = 10),
-          legend.margin = ggplot2::margin(l = 12)
-        )
+      p_global <- .corr_heatmap_plot(
+        cor_global_df,
+        title    = paste0(toupper(method), " Correlation (Global)"),
+        subtitle = paste0("all cells (n=", length(all_cells), ")")
+      )
       
       global_png <- file.path(corr_dir, paste0("Corr_", method, "_", prefix, "_global.png"))
       ggplot2::ggsave(filename = global_png, plot = p_global, width = 5.6, height = 4.6, dpi = 300, bg = "white")
@@ -954,42 +960,11 @@ run_gene_correlations <- function(seurat_obj,
           clean_label <- gsub("[^A-Za-z0-9]", "_", grp_cond_label)
           out_file <- file.path(corr_dir, paste0("Corr_", method, "_", prefix, "_", clean_label, ".png"))
 
-          p <- ggplot2::ggplot(cor_df, ggplot2::aes(x = Gene_Y, y = Gene_X, fill = Correlation)) +
-            ggplot2::geom_tile(color = "darkgray", linewidth = 0.6) + 
-            ggplot2::geom_text(
-              ggplot2::aes(label = sprintf("%.2f", Correlation)), 
-              size = 3.8, 
-              color = "black"
-            ) +
-            ggplot2::scale_fill_gradient2(
-              low = "blue", mid = "white", high = "red", midpoint = 0,
-              limits = c(-1, 1), breaks = c(-1, -0.5, 0, 0.5, 1),
-              labels = c("-1.0", "-0.5", "0.0", "0.5", "1.0"),
-              guide = ggplot2::guide_colorbar(
-                title = "Corr", title.position = "top", title.hjust = 0.5,
-                barwidth = ggplot2::unit(0.45, "cm"), barheight = ggplot2::unit(4.2, "cm"),
-                ticks.colour = "white", ticks.linewidth = 0.8
-              )
-            ) +
-            ggplot2::coord_fixed() +
-            ggplot2::scale_y_discrete(limits = rev(unique(cor_df$Gene_X))) +
-            ggplot2::scale_x_discrete(limits = unique(cor_df$Gene_Y)) +
-            ggplot2::theme_minimal() +
-            ggplot2::labs(
-              title = paste0(toupper(method), " Corr: ", grp),
-              subtitle = paste0("(", cond, ", n=", n_cells, ")"),
-              x = NULL, y = NULL
-            ) +
-            ggplot2::theme(
-              plot.title = ggplot2::element_text(face = "bold", size = 15, hjust = 0.5, margin = ggplot2::margin(b = 4)),
-              plot.subtitle = ggplot2::element_text(size = 11, hjust = 0.5, margin = ggplot2::margin(b = 12)),
-              axis.text.y = ggplot2::element_text(size = 11, color = "black"),
-              axis.text.x = ggplot2::element_text(angle = 90, vjust = 0.5, hjust = 1, size = 11, color = "black"),
-              panel.grid = ggplot2::element_blank(),
-              legend.title = ggplot2::element_text(size = 11, face = "bold"),
-              legend.text = ggplot2::element_text(size = 10),
-              legend.margin = ggplot2::margin(l = 12)
-            )
+          p <- .corr_heatmap_plot(
+            cor_df,
+            title    = paste0(toupper(method), " Corr: ", grp),
+            subtitle = paste0("(", cond, ", n=", n_cells, ")")
+          )
           ggplot2::ggsave(filename = out_file, plot = p, width = 5.6, height = 4.6, dpi = 300, bg = "white")
         }, error = function(e) {
           message(" -> Heatmap skipped for ", grp_cond_label, ": ", e$message)

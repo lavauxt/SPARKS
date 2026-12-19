@@ -18,9 +18,11 @@
 #' The file needs no server, no network and no companion files: the page
 #' styles and script are embedded in the package code, plotly.js is inlined
 #' once from the installed \pkg{plotly} package, and the data are embedded as
-#' JSON. Only a small index is parsed when the page opens; each table, dataset
-#' and figure image sits in its own inert data block that is decoded the first
-#' time it is shown, and each tab is drawn lazily when opened.
+#' JSON. Only a small index is parsed when the page opens; each table, dataset,
+#' figure specification, figure image, the file list and the run information sit
+#' in their own inert data blocks that are decoded the first time they are shown.
+#' Each tab is built when opened and each plot is drawn only once it scrolls
+#' into view, so large reports open quickly.
 #'
 #' Figures are drawn from compact "panels" extracted from the saved Seurat
 #' objects ([sparks_panel()]): a down-sampled embedding, a handful of metadata
@@ -87,6 +89,25 @@ sparks_report <- function(results_dir,
   images <- .report_images(bundle, if (isTRUE(embed_images)) image_budget_mb else 0,
                            if (isTRUE(embed_images)) max_image_mb else 0, out_dir, say)
 
+  # Only small heads go into the index parsed when the page opens. A figure's
+  # plotly spec / matrices ("sf-<id>"), the file list ("sr-files") and the run
+  # information ("sr-run") sit in their own inert blocks, decoded when first shown.
+  figure_heads <- lapply(figures, function(f) {
+    # gsea_projection figures have no plotly spec (drawn client-side); keep their
+    # payload intact, only re-class `spec_json` for the others.
+    if (!is.null(f$spec_json)) {
+      f$spec <- structure(f$spec_json, class = "json")
+      f$spec_json <- NULL
+    }
+    payload <- intersect(names(f), .FIGURE_PAYLOAD)
+    if (length(payload)) add_blob(paste0("sf-", f$id), .json(f[payload]))
+    f[setdiff(names(f), payload)]
+  })
+  files <- .report_files(bundle, out_dir)
+  run <- .report_run(bundle)
+  add_blob("sr-files", .json(files))
+  add_blob("sr-run", .json(run))
+
   data <- list(
     meta = list(
       title = title %||% paste("SPARKS report -", basename(bundle$dir)),
@@ -104,18 +125,10 @@ sparks_report <- function(results_dir,
     notes = .report_notes(bundle, out_dir),
     datasets = lapply(datasets$datasets, `[[`, "head"),
     tables = lapply(tables, `[[`, "json"),
-    figures = lapply(figures, function(f) {
-      # gsea_projection figures have no plotly spec (drawn client-side); keep
-      # their payload intact, only re-class `spec_json` for the others.
-      if (!is.null(f$spec_json)) {
-        f$spec <- structure(f$spec_json, class = "json")
-        f$spec_json <- NULL
-      }
-      f
-    }),
+    figures = figure_heads,
     images = lapply(images, `[[`, "head"),
-    files = .report_files(bundle, out_dir),
-    run = .report_run(bundle)
+    files = list(n = length(files$rel)),
+    run = list(has_log = run$has_log)
   )
   for (im in images) if (!is.null(im$src)) add_blob(paste0("si-", im$head$id), im$src)
 
@@ -144,6 +157,9 @@ sparks_report <- function(results_dir,
   need[!vapply(need, requireNamespace, logical(1), quietly = TRUE)]
 }
 
+# Figure fields that are decoded lazily by the client (see sparks_report()).
+.FIGURE_PAYLOAD <- c("spec", "by_pathway", "data")
+
 .KIND_LABELS <- c(
   markers_all = "Cluster markers (one vs rest)", deg_sig = "Significant DEGs",
   deg_counts = "DEG counts", deg_summary = "Marker / DEG summary",
@@ -166,6 +182,9 @@ sparks_report <- function(results_dir,
 }
 
 .arr <- function(x) I(as.vector(x))
+
+# "comparison / unit / grouping" label of an analysis, skipping missing parts.
+.where_label <- function(...) paste(stats::na.omit(c(...)), collapse = " / ")
 
 # ---- Datasets --------------------------------------------------------------------
 
@@ -579,8 +598,7 @@ sparks_report <- function(results_dir,
     kind <- files$kind[[1L]]
     stem <- if (kind == "escape") sub("^Escape_Scores_([^_]+)_.*$", "\\1", files$name[[1L]]) else
       if (kind %in% .STACKED_KINDS && nrow(files) > 1L) "" else .strip_kind_prefix(files$name[[1L]])
-    where <- paste(stats::na.omit(c(files$comparison[[1L]], files$unit[[1L]], files$grouping[[1L]])),
-                   collapse = " / ")
+    where <- .where_label(files$comparison[[1L]], files$unit[[1L]], files$grouping[[1L]])
     label <- paste0(if (nzchar(where)) paste0(where, " - ") else "",
                     unname(.KIND_LABELS[kind]), if (nzchar(stem)) paste0(" [", stem, "]") else "")
     id <- push(df, kind, label, files, nrow(df))
@@ -606,11 +624,15 @@ sparks_report <- function(results_dir,
 .report_figures <- function(bundle, datasets, say) {
   sample_counts <- datasets$sample_counts
   figs <- list()
+  # Every figure gets the next id ("f1", "f2", ...); `fig` holds the rest.
+  push <- function(fig) {
+    figs[[length(figs) + 1L]] <<- c(list(id = paste0("f", length(figs) + 1L)), fig)
+    invisible()
+  }
   add <- function(tab, title, group, p) {
     spec <- tryCatch(.figure_spec_json(p), error = function(e) NULL)
     if (is.null(spec)) return(invisible())
-    figs[[length(figs) + 1L]] <<- list(id = paste0("f", length(figs) + 1L), tab = tab,
-                                       title = title, group = group, spec_json = spec)
+    push(list(tab = tab, title = title, group = group, spec_json = spec))
   }
   if (!is.null(sample_counts) && nrow(sample_counts)) {
     add("overview", "Cells per sample", NULL, .safe_fig(sparks_fig_cells_per_sample(sample_counts)))
@@ -625,7 +647,7 @@ sparks_report <- function(results_dir,
                          !is.na(cat$grouping), c("comparison", "unit", "grouping")])
   for (i in seq_len(nrow(groups))) {
     g <- groups[i, ]
-    where <- paste(stats::na.omit(c(g$comparison, g$unit, g$grouping)), collapse = " / ")
+    where <- .where_label(g$comparison, g$unit, g$grouping)
     rows <- cat$comparison %in% g$comparison & cat$unit %in% g$unit & cat$grouping %in% g$grouping
     dc <- sparks_table(bundle, "deg_counts", g$comparison, g$unit, g$grouping)
     if (nrow(dc)) add("de", "Significant genes per group", where, .safe_fig(sparks_fig_deg_counts(dc)))
@@ -686,12 +708,11 @@ sparks_report <- function(results_dir,
       by_pw <- by_pw[order(vapply(by_pw, function(d) min(d$padj, na.rm = TRUE),
                                   numeric(1)), na.last = TRUE)]
       by_pw <- utils::head(by_pw, 20L)
-      figs[[length(figs) + 1L]] <- list(
-        id = paste0("f", length(figs) + 1L),
+      push(list(
         tab = "enrichment",
         kind = "gsea_projection",
         title = "Gene-set enrichment on the embedding",
-        group = paste(stats::na.omit(c(cmp, grp)), collapse = " / "),
+        group = .where_label(cmp, grp),
         dataset_index = ds_idx - 1L,        # 0-based index into DATA.datasets
         grouping_col  = grp,
         pathways      = .arr(names(by_pw)),
@@ -700,7 +721,7 @@ sparks_report <- function(results_dir,
           NES    = .arr(round(d$NES, 4L)),
           padj   = .arr(signif(d$padj, 4L))
         ))
-      )
+      ))
     }
   }
 
@@ -714,15 +735,14 @@ sparks_report <- function(results_dir,
   for (i in seq_along(datasets$datasets)) {
     pw_cols <- datasets$datasets[[i]]$head$pathway_cols
     if (!length(pw_cols)) next
-    figs[[length(figs) + 1L]] <- list(
-      id = paste0("f", length(figs) + 1L),
+    push(list(
       tab = "enrichment",
       kind = "escape_projection",
       title = "Pathway scores on the embedding (per cell)",
       group = datasets$datasets[[i]]$head$label,
       dataset_index = i - 1L,
       pathways = .arr(pw_cols)
-    )
+    ))
   }
 
   # ---- Interactive correlation-table heatmaps -------------------------------------
@@ -789,15 +809,14 @@ sparks_report <- function(results_dir,
       })
       list(method = m, genes_x = .arr(gene_x), genes_y = .arr(gene_y), scopes = scs)
     })
-    figs[[length(figs) + 1L]] <- list(
-      id = paste0("f", length(figs) + 1L),
+    push(list(
       tab = "correlation",
       kind = "corr_table_heatmap",
       title = "Gene-gene correlations (pipeline tables)",
-      group = paste(stats::na.omit(c(g$comparison, g$unit, g$grouping)), collapse = " / "),
+      group = .where_label(g$comparison, g$unit, g$grouping),
       methods = lapply(payload, function(p) p$method),
       data = payload
-    )
+    ))
   }
 
   say("built ", length(figs), " figures")
@@ -957,8 +976,7 @@ sparks_report <- function(results_dir,
     }
     list(head = list(
       id = paste0("i", i), label = sub("\\.[A-Za-z]+$", "", img$name[[i]]),
-      group = paste(stats::na.omit(c(img$comparison[[i]], img$unit[[i]], img$grouping[[i]])),
-                    collapse = " / "),
+      group = .where_label(img$comparison[[i]], img$unit[[i]], img$grouping[[i]]),
       category = img$category[[i]] %||% "", rel = img$rel[[i]],
       href = .href(img$path[[i]], out_dir), bytes = img$size[[i]],
       embedded = !is.null(src)), src = src)

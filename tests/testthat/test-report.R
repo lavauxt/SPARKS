@@ -5,6 +5,19 @@ report_data <- function(html_path) {
   jsonlite::fromJSON(gsub("<\\/", "</", m[[2L]], fixed = TRUE), simplifyVector = FALSE)
 }
 
+# Text of one lazily decoded block ("sd-<id>", "sf-<id>", "sr-files", "si-<id>", ...).
+report_blob <- function(html, id, type = "application/json") {
+  open <- sprintf('<script type="%s" id="%s">', type, id)
+  start <- regexpr(open, html, fixed = TRUE)
+  if (start < 0L) return(NULL)
+  from <- start + nchar(open)
+  substr(html, from, from + regexpr("</script>", substring(html, from), fixed = TRUE) - 2L)
+}
+report_blob_json <- function(html, id) {
+  txt <- report_blob(html, id)
+  if (is.null(txt)) NULL else jsonlite::fromJSON(txt, simplifyVector = FALSE)
+}
+
 build_demo_report <- function() {
   skip_if_no_report_stack()
   dir <- demo_copy(parent.frame())
@@ -23,7 +36,8 @@ test_that("sparks_report writes one self-contained HTML file", {
   expect_false(grepl("https?://[^\"' ]+\\.(js|css|woff2?)", r$html))
   # plotly.js ships exactly once (its bundle sets window.PLOTLYENV)
   expect_equal(lengths(regmatches(r$html, gregexpr("window.PLOTLYENV", r$html, fixed = TRUE))), 1L)
-  expect_equal(lengths(regmatches(r$html, gregexpr("<script", r$html, fixed = TRUE))), 3L)
+  # exactly two executable scripts (plotly.js and the report); the rest are inert data blocks
+  expect_equal(lengths(regmatches(r$html, gregexpr("<script>", r$html, fixed = TRUE))), 2L)
   expect_match(r$html, "<title>SPARKS report - ", fixed = FALSE)
   expect_match(r$html, "Synthetic demo data", fixed = TRUE)
 })
@@ -37,7 +51,9 @@ test_that("the report data block is valid JSON with every section", {
   expect_equal(d$summary$cells, 240)
   expect_equal(d$summary$samples, 4)
   expect_gte(length(d$datasets), 1L)
-  ds <- d$datasets[[1L]]
+  # the index only holds dataset heads; cells, coordinates and genes sit in "sd-<id>"
+  expect_null(d$datasets[[1L]]$cells)
+  ds <- report_blob_json(r$html, paste0("sd-", d$datasets[[1L]]$id))
   expect_length(ds$cells, 240L)
   expect_length(ds$x, 240L)
   expect_true(all(c("cell_type", "orig.ident", "condition") %in% names(ds$meta)))
@@ -50,9 +66,16 @@ test_that("the report data block is valid JSON with every section", {
   expect_true(all(c("markers_all", "gsea", "proportions", "deg_counts") %in% kinds))
   tabs <- vapply(d$figures, function(f) f$tab, character(1))
   expect_true(all(c("overview", "qc", "de", "enrichment", "composition") %in% tabs))
-  # every figure spec was spliced in as an object, not left as a placeholder string
-  expect_false(any(vapply(d$figures, function(f) is.character(f$spec), logical(1))))
+  # figure payloads are kept out of the index and decoded on demand from "sf-<id>"
+  expect_false(any(vapply(d$figures, function(f) any(c("spec", "by_pathway", "data") %in% names(f)), logical(1))))
+  plotly_figs <- Filter(function(f) is.null(f$kind), d$figures)
+  expect_gt(length(plotly_figs), 0L)
+  spec <- report_blob_json(r$html, paste0("sf-", plotly_figs[[1L]]$id))$spec
+  expect_true(is.list(spec) && !is.null(spec$data))      # an object, not a string
   expect_false(grepl("@@SPARKS_FIG", r$html, fixed = TRUE))
+  # file list and run information are lazy too; the index keeps only their head
+  expect_equal(d$files$n, length(report_blob_json(r$html, "sr-files")$rel))
+  expect_false(is.null(report_blob_json(r$html, "sr-run")))
 })
 
 test_that("tables are column-oriented, rounded and capped", {
@@ -60,8 +83,10 @@ test_that("tables are column-oriented, rounded and capped", {
   dir <- demo_copy()
   out <- file.path(dir, "r.html")
   suppressMessages(sparks_report(dir, output_file = out, quiet = TRUE, max_table_rows = 10L))
+  html <- paste(readLines(out, warn = FALSE, encoding = "UTF-8"), collapse = "\n")
   d <- report_data(out)
   mk <- Filter(function(t) t$kind == "markers_all", d$tables)[[1L]]
+  mk$data <- report_blob_json(html, paste0("sd-", mk$id))
   expect_lte(mk$n, 10L)
   expect_true(mk$truncated)
   expect_gt(mk$n_total, 10L)
@@ -86,7 +111,8 @@ test_that("a re-run of the report reflects interactive analyses", {
   expect_length(ex, 1L)
   expect_match(ex[[1L]]$label, "B vs rest")
   # the report indexes the file tree but never its own interactive store
-  expect_false(any(grepl("_targets", vapply(d$files, function(f) f$rel, character(1)))))
+  files <- report_blob_json(paste(readLines(out, warn = FALSE, encoding = "UTF-8"), collapse = "\n"), "sr-files")
+  expect_false(any(grepl("_targets", unlist(files$rel))))
 })
 
 test_that("images are embedded within the budget and linked beyond it", {
@@ -97,18 +123,23 @@ test_that("images are embedded within the budget and linked beyond it", {
   grDevices::png(file.path(png_dir, "VlnPlot_b.png"), width = 200, height = 200); graphics::plot(2); grDevices::dev.off()
   out <- file.path(dir, "r.html")
   suppressMessages(sparks_report(dir, output_file = out, quiet = TRUE))
+  html <- paste(readLines(out, warn = FALSE, encoding = "UTF-8"), collapse = "\n")
   imgs <- report_data(out)$images
   expect_length(imgs, 2L)
-  expect_true(all(vapply(imgs, function(i) startsWith(i$src, "data:image/png;base64,"), logical(1))))
+  expect_true(all(vapply(imgs, function(i) isTRUE(i$embedded), logical(1))))
+  expect_true(all(vapply(imgs, function(i) startsWith(
+    report_blob(html, paste0("si-", i$id), "text/plain"), "data:image/png;base64,"), logical(1))))
   suppressMessages(sparks_report(dir, output_file = out, quiet = TRUE, embed_images = FALSE))
+  html <- paste(readLines(out, warn = FALSE, encoding = "UTF-8"), collapse = "\n")
   imgs <- report_data(out)$images
-  expect_true(all(vapply(imgs, function(i) is.null(i$src), logical(1))))
+  expect_false(any(vapply(imgs, function(i) isTRUE(i$embedded), logical(1))))
+  expect_false(grepl('id="si-', html, fixed = TRUE))
   expect_setequal(vapply(imgs, function(i) i$rel, character(1)),
                   c("Demo/QC/VlnPlot_a.png", "Demo/QC/VlnPlot_b.png"))
 })
 
 test_that("JSON stays inert inside the script element", {
-  json <- .report_json(list(a = "</script><!-- x"), character())
+  json <- .json(list(a = "</script><!-- x"))
   expect_false(grepl("</script", json, fixed = TRUE))
   expect_false(grepl("<!--", json, fixed = TRUE))
 })
@@ -173,6 +204,8 @@ test_that("the pipeline-level report honours the configured options", {
   out <- suppressMessages(.write_unified_report(dir))
   d <- report_data(out)
   expect_equal(d$meta$title, "Configured title")
-  expect_lte(length(d$datasets[[1L]]$cells), 100L)
+  html <- paste(readLines(out, warn = FALSE, encoding = "UTF-8"), collapse = "\n")
+  ds <- report_blob_json(html, paste0("sd-", d$datasets[[1L]]$id))
+  expect_lte(length(ds$cells), 100L)
   expect_equal(d$datasets[[1L]]$n_total, 240)
 })

@@ -484,18 +484,10 @@ generate_expression_heatmap <- function(seurat_obj, group_by_col, out_dir,
   )
   Seurat::Idents(seurat_obj) <- "group_condition"
 
-  avg <- get_avg_expr(seurat_obj, layer = "data")
-  if (is.null(avg) || nrow(avg) == 0L) return(invisible(NULL))
-
-  junk_pat  <- get_junk_pattern(species_target)
-  avg_filt  <- avg[!grepl(junk_pat, rownames(avg)), , drop = FALSE]
-  if (nrow(avg_filt) < 2L) return(invisible(NULL))
-
-  top_genes <- unique(unlist(lapply(seq_len(ncol(avg_filt)), function(i) {
-    n <- min(top_n, nrow(avg_filt))
-    names(sort(avg_filt[, i], decreasing = TRUE)[seq_len(n)])
-  })))
-  if (length(top_genes) < 2L) return(invisible(NULL))
+  top <- .top_avg_genes(get_avg_expr(seurat_obj, layer = "data"), species_target, top_n)
+  if (is.null(top)) return(invisible(NULL))
+  avg_filt  <- top$avg
+  top_genes <- top$genes
 
   ph <- safe_run(
     pheatmap::pheatmap(
@@ -608,24 +600,69 @@ generate_subcluster_heatmaps <- function(seurat_obj, genes, out_dir, prefix) {
   mat <- mat[genes, , drop = FALSE]
 
   conditions <- seurat_obj$condition
-  
-  cond_levels <- levels(factor(conditions))
-  agg_mat <- vapply(cond_levels, function(cond) {
-    cells <- names(conditions)[conditions == cond]
-    if (length(cells) == 0L) return(rep(NA_real_, nrow(mat)))
-    if (length(cells) == 1L) return(as.numeric(mat[, cells]))
-    rowMeans(mat[, cells, drop = FALSE], na.rm = TRUE)
+  agg_mat <- .group_mean_matrix(mat, names(conditions), conditions,
+                                levels(factor(conditions)))
+  p_agg <- .zscore_tile_plot(agg_mat, genes, paste0(prefix, " - average z-score"),
+                             ggplot2::element_text(face = "bold", size = 11))
+
+  calc_height <- max(4, length(genes) * 0.4)
+
+  ggplot2::ggsave(
+    file.path(out_dir, paste0(prefix, "_Heatmap_Aggregated.png")), 
+    plot = p_agg, width = 5, height = calc_height
+  )
+}
+
+# ---- Helpers shared by the expression / signature heatmaps -----------------------
+
+# Top expressed genes of every column of an average-expression matrix after the
+# species' junk genes (mitochondrial, ribosomal, ...) are dropped.
+# Returns list(avg = filtered matrix, genes = gene names), or NULL when fewer than
+# two genes remain (callers then skip their heatmap).
+.top_avg_genes <- function(avg, species_target, top_n) {
+  if (is.null(avg) || nrow(avg) == 0L) return(NULL)
+  avg_filt <- avg[!grepl(get_junk_pattern(species_target), rownames(avg)), , drop = FALSE]
+  if (nrow(avg_filt) < 2L) return(NULL)
+  top_genes <- unique(unlist(lapply(seq_len(ncol(avg_filt)), function(i) {
+    n <- min(top_n, nrow(avg_filt))
+    names(sort(avg_filt[, i], decreasing = TRUE)[seq_len(n)])
+  })))
+  if (length(top_genes) < 2L) return(NULL)
+  list(avg = avg_filt, genes = top_genes)
+}
+
+# Blue-white-red palette for row z-scores clipped to [-2, 2] (pheatmap).
+.zscore_palette <- function() {
+  breaks <- seq(-2, 2, by = 0.04)
+  list(breaks = breaks,
+       color = grDevices::colorRampPalette(c("blue", "white", "red"))(length(breaks)))
+}
+
+# Mean of a genes x cells matrix over each group of cells (groups without a cell
+# give NA). `cells` and `groups` run in parallel; the result has one column per level.
+.group_mean_matrix <- function(mat, cells, groups, levels) {
+  groups <- as.character(groups)
+  agg_mat <- vapply(levels, function(g) {
+    in_group <- cells[which(groups == g)]
+    if (length(in_group) == 0L) return(rep(NA_real_, nrow(mat)))
+    if (length(in_group) == 1L) return(as.numeric(mat[, in_group]))
+    rowMeans(mat[, in_group, drop = FALSE], na.rm = TRUE)
   }, FUN.VALUE = numeric(nrow(mat)))
   rownames(agg_mat) <- rownames(mat)
-  
+  agg_mat
+}
+
+# Genes x groups tile heatmap of mean z-scores (colour clipped to [-2, 2]).
+# `x_text` is the ggplot2 element_text used for the group labels.
+.zscore_tile_plot <- function(agg_mat, genes, title, x_text) {
   df_long <- as.data.frame(agg_mat)
   df_long$gene <- rownames(df_long)
-  df_long <- tidyr::pivot_longer(df_long, cols = -gene, names_to = "Condition", values_to = "z_score")
+  df_long <- tidyr::pivot_longer(df_long, cols = -gene,
+                                 names_to = "Group", values_to = "z_score")
+  df_long$Group <- factor(df_long$Group, levels = colnames(agg_mat))
+  df_long$gene  <- factor(df_long$gene,  levels = rev(genes))
 
-  df_long$Condition <- factor(df_long$Condition, levels = levels(factor(conditions)))
-  df_long$gene      <- factor(df_long$gene, levels = rev(genes))
-
-  p_agg <- ggplot2::ggplot(df_long, ggplot2::aes(x = Condition, y = gene, fill = z_score)) +
+  ggplot2::ggplot(df_long, ggplot2::aes(x = Group, y = gene, fill = z_score)) +
     ggplot2::geom_tile(color = "white", linewidth = 0.5) +
     ggplot2::scale_fill_gradient2(
       low = "blue", mid = "white", high = "red", midpoint = 0,
@@ -634,33 +671,19 @@ generate_subcluster_heatmaps <- function(seurat_obj, genes, out_dir, prefix) {
       labels = c("-2", "-1", "-0.5", "0", "0.5", "1", "2"),
       limits = c(-2, 2),
       oob = scales::squish,
-      guide = ggplot2::guide_colorbar(
-        title.position = "top", 
-        title.hjust = 0.5
-      )
+      guide = ggplot2::guide_colorbar(title.position = "top", title.hjust = 0.5)
     ) +
-    ggplot2::scale_x_discrete(position = "top") + 
+    ggplot2::scale_x_discrete(position = "top") +
     ggplot2::theme_minimal(base_size = 12) +
     ggplot2::theme(
-      axis.text.x      = ggplot2::element_text(face = "bold", size = 11),
-      axis.text.y      = ggplot2::element_text(face = "italic", size = 10),
-      panel.grid       = ggplot2::element_blank(),
-      plot.title       = ggplot2::element_text(hjust = 0.5, face = "bold"),
-      legend.position  = "right",
-      legend.title     = ggplot2::element_text(size = 10, face = "bold")
+      axis.text.x     = x_text,
+      axis.text.y     = ggplot2::element_text(face = "italic", size = 10),
+      panel.grid      = ggplot2::element_blank(),
+      plot.title      = ggplot2::element_text(hjust = 0.5, face = "bold"),
+      legend.position = "right",
+      legend.title    = ggplot2::element_text(size = 10, face = "bold")
     ) +
-    ggplot2::labs(
-      title = paste0(prefix, " - average z-score"),
-      x = NULL,
-      y = NULL
-    )
-
-  calc_height <- max(4, length(genes) * 0.4)
-
-  ggplot2::ggsave(
-    file.path(out_dir, paste0(prefix, "_Heatmap_Aggregated.png")), 
-    plot = p_agg, width = 5, height = calc_height
-  )
+    ggplot2::labs(title = title, x = NULL, y = NULL)
 }
 
 .signature_dotplot_dimensions <- function(n_genes, n_combo) {
@@ -777,53 +800,14 @@ generate_gene_signature_plots <- function(seurat_obj, genes, out_dir, prefix,
                                 layer = "scale.data")
     mat <- mat[genes, , drop = FALSE]
 
-    combo_vec  <- as.character(seurat_obj$.sig_group)
-    combo_lvls <- levels(seurat_obj$.sig_group)
-    agg_mat <- vapply(combo_lvls, function(grp) {
-      cells <- colnames(seurat_obj)[combo_vec == grp]
-      if (length(cells) == 0L) return(rep(NA_real_, nrow(mat)))
-      if (length(cells) == 1L) return(as.numeric(mat[, cells]))
-      rowMeans(mat[, cells, drop = FALSE], na.rm = TRUE)
-    }, FUN.VALUE = numeric(nrow(mat)))
-    rownames(agg_mat) <- rownames(mat)
-
-    df_long <- as.data.frame(agg_mat)
-    df_long$gene <- rownames(df_long)
-    df_long <- tidyr::pivot_longer(df_long, cols = -gene,
-                                   names_to = "Group", values_to = "z_score")
-    df_long$Group <- factor(df_long$Group, levels = combo_lvls)
-    df_long$gene  <- factor(df_long$gene,  levels = rev(genes))
-
-    ggplot2::ggplot(df_long, ggplot2::aes(x = Group, y = gene, fill = z_score)) +
-      ggplot2::geom_tile(color = "white", linewidth = 0.5) +
-      ggplot2::scale_fill_gradient2(
-        low = "blue", mid = "white", high = "red", midpoint = 0,
-        name = "z-score",
-        breaks = c(-2, -1, -0.5, 0, 0.5, 1, 2),
-        labels = c("-2", "-1", "-0.5", "0", "0.5", "1", "2"),
-        limits = c(-2, 2),
-        oob = scales::squish,
-        guide = ggplot2::guide_colorbar(title.position = "top", title.hjust = 0.5)
-      ) +
-      ggplot2::scale_x_discrete(position = "top") +
-      ggplot2::theme_minimal(base_size = 12) +
-      ggplot2::theme(
-        axis.text.x     = ggplot2::element_text(face = "bold", size = 9,
-                                                 angle = label_style$angle,
-                                                 hjust = label_style$hjust,
-                                                 vjust = 0.5),
-        axis.text.y     = ggplot2::element_text(face = "italic", size = 10),
-        panel.grid      = ggplot2::element_blank(),
-        plot.title      = ggplot2::element_text(hjust = 0.5, face = "bold"),
-        legend.position = "right",
-        legend.title    = ggplot2::element_text(size = 10, face = "bold")
-      ) +
-      ggplot2::labs(
-        title = paste0(prefix, " | ", signature_name, " - average z-score (",
-                       group_by_col, if (has_condition) paste0(" x ", condition_col) else "",
-                       ")"),
-        x = NULL, y = NULL
-      )
+    agg_mat <- .group_mean_matrix(mat, colnames(seurat_obj), seurat_obj$.sig_group,
+                                  levels(seurat_obj$.sig_group))
+    .zscore_tile_plot(
+      agg_mat, genes,
+      paste0(prefix, " | ", signature_name, " - average z-score (",
+             group_by_col, if (has_condition) paste0(" x ", condition_col) else "", ")"),
+      ggplot2::element_text(face = "bold", size = 9, angle = label_style$angle,
+                            hjust = label_style$hjust, vjust = 0.5))
   }, label = paste0("Aggregated heatmap (", signature_name, ")"))
 
   if (!is.null(agg_plot)) {
@@ -918,20 +902,11 @@ generate_cluster_zscore_heatmap <- function(seurat_obj, group_by_col, out_dir, p
   }
 
   Seurat::Idents(seurat_obj) <- group_by_col
-  avg <- get_avg_expr(seurat_obj, layer = "data")
-  if (is.null(avg) || nrow(avg) == 0L) return(invisible(NULL))
-  junk_pat <- get_junk_pattern(species_target)
-  avg_filt <- avg[!grepl(junk_pat, rownames(avg)), , drop = FALSE]
-  if (nrow(avg_filt) < 2L) return(invisible(NULL))
-  top_genes <- unique(unlist(lapply(seq_len(ncol(avg_filt)), function(i) {
-    n <- min(top_n, nrow(avg_filt))
-    names(sort(avg_filt[, i], decreasing = TRUE)[seq_len(n)])
-  })))
-  
-  if (length(top_genes) < 2L) return(invisible(NULL))
-
-  breaks_list <- seq(-2, 2, by = 0.04)
-  color_pal   <- grDevices::colorRampPalette(c("blue", "white", "red"))(length(breaks_list))
+  top <- .top_avg_genes(get_avg_expr(seurat_obj, layer = "data"), species_target, top_n)
+  if (is.null(top)) return(invisible(NULL))
+  avg_filt  <- top$avg
+  top_genes <- top$genes
+  pal <- .zscore_palette()
 
   ph <- safe_run(
     pheatmap::pheatmap(
@@ -942,8 +917,8 @@ generate_cluster_zscore_heatmap <- function(seurat_obj, group_by_col, out_dir, p
       show_rownames = TRUE,
       fontsize_row  = max(5, 12 - length(top_genes)/15),
       main          = paste0("Top ", top_n, " Avg Genes (Z-Scored) | ", prefix, " | ", group_by_col),
-      color         = color_pal,
-      breaks        = breaks_list,
+      color         = pal$color,
+      breaks        = pal$breaks,
       silent        = TRUE
     ),
     label = "pheatmap z-score heatmap"
@@ -1013,25 +988,15 @@ generate_cluster_zscore_heatmap_split_condition <- function(seurat_obj,
   }
 
   Seurat::Idents(seurat_obj) <- "group_condition"
-  avg <- get_avg_expr(seurat_obj, layer = "data")
-  if (is.null(avg) || nrow(avg) == 0L) return(invisible(NULL))
+  top <- .top_avg_genes(get_avg_expr(seurat_obj, layer = "data"), species_target, top_n)
+  if (is.null(top)) return(invisible(NULL))
+  top_genes <- top$genes
 
-  junk_pat <- get_junk_pattern(species_target)
-  avg_filt <- avg[!grepl(junk_pat, rownames(avg)), , drop = FALSE]
-  if (nrow(avg_filt) < 2L) return(invisible(NULL))
-
-  top_genes <- unique(unlist(lapply(seq_len(ncol(avg_filt)), function(i) {
-    n <- min(top_n, nrow(avg_filt))
-    names(sort(avg_filt[, i], decreasing = TRUE)[seq_len(n)])
-  })))
-  if (length(top_genes) < 2L) return(invisible(NULL))
-
-  mat <- as.matrix(avg_filt[top_genes, , drop = FALSE])
+  mat <- as.matrix(top$avg[top_genes, , drop = FALSE])
 
   mat_scaled <- t(scale(t(mat)))
 
-  breaks_list <- seq(-2, 2, by = 0.04)
-  color_pal   <- grDevices::colorRampPalette(c("blue", "white", "red"))(length(breaks_list))
+  pal <- .zscore_palette()
 
   ph <- safe_run(
     pheatmap::pheatmap(
@@ -1043,8 +1008,8 @@ generate_cluster_zscore_heatmap_split_condition <- function(seurat_obj,
       fontsize_row  = max(5, 12 - length(top_genes) / 15),
       main          = paste0("Top ", top_n, " Genes (Z-Scored) | ", prefix, " | ",
                              group_by_col, " × ", condition_col),
-      color         = color_pal,
-      breaks        = breaks_list,
+      color         = pal$color,
+      breaks        = pal$breaks,
       silent        = TRUE
     ),
     label = "pheatmap z-score (split by condition)"

@@ -187,8 +187,11 @@ dialog.lightbox img { max-width: 96vw; max-height: 92vh; background: #fff; borde
 .SPARKS_REPORT_JS <- r"---(
 /* SPARKS unified report -- client-side app.
    Reads the small JSON index in #sparks-data. Heavy payloads (datasets, tables,
-   images) live in their own inert <script> blocks and are decoded on first use.
-   Every figure is drawn with the inlined plotly.js; no network access is needed. */
+   figure specs, the file list, run information, images) live in their own inert
+   <script> blocks and are decoded on first use. Plots are only drawn once they
+   come near the viewport (see whenVisible()), so opening a tab costs what is on
+   screen, not what the tab contains. Every figure is drawn with the inlined
+   plotly.js; no network access is needed. */
 (function () {
   'use strict';
 
@@ -197,13 +200,25 @@ dialog.lightbox img { max-width: 96vw; max-height: 92vh; background: #fff; borde
   var $ = function (s, r) { return (r || document).querySelector(s); };
   var $$ = function (s, r) { return Array.prototype.slice.call((r || document).querySelectorAll(s)); };
 
+  // Inert payload blocks: 'sd-<id>' datasets and tables, 'sf-<id>' figure specs,
+  // 'sr-run' / 'sr-files' run information and file list, 'si-<id>' images.
   var blobCache = {};
   function blob(id) {
     if (blobCache[id] !== undefined) return blobCache[id];
-    var el = document.getElementById('sd-' + id), v = null;
+    var el = document.getElementById(id), v = null;
     if (el) { try { v = JSON.parse(el.textContent); } catch (e) { if (window.console) console.error(e); } el.textContent = ''; }
     blobCache[id] = v; return v;
   }
+  // Merge a lazily decoded payload into its always-present head object.
+  function lazyFields(head, id, fallback) {
+    if (!head._loaded) {
+      var b = blob(id) || fallback || {};
+      Object.keys(b).forEach(function (k) { head[k] = b[k]; });
+      head._loaded = true;
+    }
+    return head;
+  }
+  function figData(f) { return lazyFields(f, 'sf-' + f.id); }
   function imgSrc(im) {
     if (!im.embedded) return null;
     if (im._src) return im._src;
@@ -213,7 +228,7 @@ dialog.lightbox img { max-width: 96vw; max-height: 92vh; background: #fff; borde
   }
   // Tables: header is in DATA.tables, columns are decoded on first use.
   function tdata(T) {
-    if (!T.data) T.data = blob(T.id) || {};
+    if (!T.data) T.data = blob('sd-' + T.id) || {};
     T.cols.forEach(function (c) { if (!T.data[c]) T.data[c] = []; });
     return T;
   }
@@ -279,6 +294,12 @@ dialog.lightbox img { max-width: 96vw; max-height: 92vh; background: #fff; borde
     try { if (val === undefined) return window.localStorage.getItem(key); window.localStorage.setItem(key, val); } catch (e) { /* storage may be unavailable */ }
     return null;
   }
+  // <option> nodes for a list of values (text defaults to the value itself).
+  function options(values, textFn) {
+    return values.map(function (v, i) { return h('option', { value: v, text: textFn ? textFn(v, i) : v }); });
+  }
+  function fillSelect(sel, values, textFn) { clear(sel); append(sel, options(values, textFn)); return sel; }
+  function scType(n, limit) { return n > (limit || 8000) ? 'scattergl' : 'scatter'; }
   function rafThrottle(fn) {
     var queued = false;
     return function () { if (queued) return; queued = true; requestAnimationFrame(function () { queued = false; fn(); }); };
@@ -327,16 +348,20 @@ dialog.lightbox img { max-width: 96vw; max-height: 92vh; background: #fff; borde
   }
   var themeRegex = null, themeMap = null;
   function reEscape(s) { return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); }
-  function mapTheme(obj, theme) {
-    if (theme !== 'dark') return obj;
-    if (!themeRegex) {
-      themeMap = {};
-      Object.keys(DATA.theme_map || {}).forEach(function (k) { themeMap[k.toLowerCase()] = DATA.theme_map[k]; });
-      var keys = Object.keys(themeMap);
-      themeRegex = keys.length ? new RegExp(keys.map(reEscape).join('|'), 'gi') : null;
+  // Fresh deep copy of a (cached) plotly spec -- plotly mutates what it is given --
+  // with the light-theme colours swapped for their dark equivalents when needed.
+  function themed(obj, theme) {
+    var json = JSON.stringify(obj);
+    if (theme === 'dark') {
+      if (!themeRegex) {
+        themeMap = {};
+        Object.keys(DATA.theme_map || {}).forEach(function (k) { themeMap[k.toLowerCase()] = DATA.theme_map[k]; });
+        var keys = Object.keys(themeMap);
+        themeRegex = keys.length ? new RegExp(keys.map(reEscape).join('|'), 'gi') : null;
+      }
+      if (themeRegex) json = json.replace(themeRegex, function (m) { return themeMap[m.toLowerCase()] || m; });
     }
-    if (!themeRegex) return obj;
-    return JSON.parse(JSON.stringify(obj).replace(themeRegex, function (m) { return themeMap[m.toLowerCase()] || m; }));
+    return JSON.parse(json);
   }
 
   // ------------------------------------------------------------------ plotly helpers
@@ -365,6 +390,37 @@ dialog.lightbox img { max-width: 96vw; max-height: 92vh; background: #fff; borde
       annotations: o.annotations, shapes: o.shapes, barmode: o.barmode, dragmode: o.dragmode, bargap: o.bargap
     };
   }
+  // Run fn now when el is on (or just below) the screen, otherwise as soon as it
+  // scrolls near. Elements in a hidden tab or not yet attached count as off screen.
+  // This is what keeps tabs with many figures quick to open: only what can be seen
+  // is computed and drawn, the rest waits for the reader to scroll.
+  var viewObs = null;
+  function nearView(el) {
+    var r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0 && r.bottom > -300 && r.top < (window.innerHeight || 800) + 300;
+  }
+  function whenVisible(el, fn) {
+    if (!('IntersectionObserver' in window) || nearView(el)) { cancelWait(el); fn(); return; }
+    el._wait = fn;
+    if (!viewObs) {
+      viewObs = new IntersectionObserver(function (es) {
+        es.forEach(function (e) {
+          if (!e.isIntersecting) return;
+          viewObs.unobserve(e.target);
+          var f = e.target._wait; e.target._wait = null;
+          if (f) f();
+        });
+      }, { rootMargin: '300px' });
+    }
+    viewObs.observe(el);
+  }
+  function cancelWait(el) { if (el._wait) { el._wait = null; if (viewObs) viewObs.unobserve(el); } }
+  // Plotly adds .on() only once it has drawn; until then queue handlers and replay them.
+  function queueHandlers(div) {
+    if (div.on) return;
+    div._stub = true;
+    div.on = function (ev, cb) { (div._pending = div._pending || []).push([ev, cb]); return div; };
+  }
   // build(theme) -> {data, layout, config}
   function plot(div, build) {
     if (div._note) { clear(div); div._note = false; }
@@ -372,16 +428,22 @@ dialog.lightbox img { max-width: 96vw; max-height: 92vh; background: #fff; borde
       var s = build(resolved());
       var cfg = Object.assign({}, CONFIG, s.config || {});
       s.layout.autosize = true;
+      div._w = div.clientWidth;
       window.Plotly.react(div, s.data, s.layout, cfg);
       div._dirty = false;
+      if (div._stub) {   // plotly has just replaced the stub with its real emitter
+        var q = div._pending || []; div._pending = null; div._stub = false;
+        q.forEach(function (p) { div.on(p[0], p[1]); });
+      }
     };
     if (registry.indexOf(div) < 0) registry.push(div);
-    div._render();
+    queueHandlers(div);
+    whenVisible(div, div._render);
     return div;
   }
   function specPlot(div, spec) {
     plot(div, function (t) {
-      var s = mapTheme(JSON.parse(JSON.stringify(spec)), t);
+      var s = themed(spec, t);
       s.layout = s.layout || {};
       delete s.layout.width; delete s.layout.height; delete s.layout.title;   // the card header carries the title
       if (s.layout.margin) s.layout.margin.t = Math.min(s.layout.margin.t || 16, 16);
@@ -393,19 +455,23 @@ dialog.lightbox img { max-width: 96vw; max-height: 92vh; background: #fff; borde
   var themeListeners = [];
   function rerenderAll() {
     registry = registry.filter(function (d) { return document.body.contains(d) && d._render; });
-    registry.forEach(function (d) { if (d.offsetParent !== null) d._render(); else d._dirty = true; });
+    // Plots still waiting to scroll into view pick the new theme up when they draw.
+    registry.forEach(function (d) { if (d._wait) return; if (d.offsetParent !== null) d._render(); else d._dirty = true; });
     themeListeners.forEach(function (cb) { cb(); });
   }
   // Replace a figure with a plain-text note (no stale plotly state left behind).
   function showNote(div, text) {
+    cancelWait(div);
     if (window.Plotly) window.Plotly.purge(div);
-    clear(div); div._render = null; div._note = true; div._dirty = false;
+    clear(div); div._render = null; div._note = true; div._dirty = false; div._bound = false; div._pending = null;
+    if (div._stub) { delete div.on; div._stub = false; }
     div.appendChild(emptyNote(text));
   }
   function refreshVisible(root) {
     $$('.plot', root).forEach(function (d) {
-      if (!d._render) return;
-      if (d._dirty) d._render(); else if (window.Plotly && d.data) window.Plotly.Plots.resize(d);
+      if (!d._render || d._wait) return;
+      if (d._dirty) d._render();
+      else if (window.Plotly && d.data && d.clientWidth !== d._w) { d._w = d.clientWidth; window.Plotly.Plots.resize(d); }
     });
   }
   function plotBox(cls) { return h('div', { class: 'plot ' + (cls || '') }); }
@@ -519,13 +585,8 @@ dialog.lightbox img { max-width: 96vw; max-height: 92vh; background: #fff; borde
   var state = { ds: 0, listeners: [] };
   // Dataset header (always present) merged with its payload (decoded on first use).
   function dsAt(i) {
-    var d = DATA.datasets[i];
-    if (!d._loaded) {
-      var b = blob(d.id) || { cells: [], x: [], y: [], meta: {}, genes: {}, default_genes: [] };
-      Object.keys(b).forEach(function (k) { d[k] = b[k]; });
-      d._loaded = true;
-    }
-    return d;
+    return lazyFields(DATA.datasets[i], 'sd-' + DATA.datasets[i].id,
+      { cells: [], x: [], y: [], meta: {}, genes: {}, default_genes: [] });
   }
   function ds() { return dsAt(state.ds); }
   function onDataset(cb) { state.listeners.push(cb); }
@@ -582,7 +643,7 @@ dialog.lightbox img { max-width: 96vw; max-height: 92vh; background: #fff; borde
         k.x.push(l); k.y.push(y); k.t.push(V.genes[i]);
         if (k !== ns) lab.push({ x: l, y: y, g: V.genes[i], up: k === up });
       }
-      var type = V.lfc.length > 4000 ? 'scattergl' : 'scatter';
+      var type = scType(V.lfc.length, 4000);
       var mk = function (name, s, color, opac) {
         return { type: type, mode: 'markers', name: name + ' (' + s.x.length + ')', x: s.x, y: s.y, text: s.t,
           marker: { color: color, size: 6, opacity: opac }, hovertemplate: '%{text}<br>log2FC %{x:.2f}<br>-log10 p %{y:.1f}<extra></extra>' };
@@ -668,7 +729,7 @@ dialog.lightbox img { max-width: 96vw; max-height: 92vh; background: #fff; borde
         if (!isFinite(x[i]) || !isFinite(y[i])) continue;
         var k = m ? m.codes[i] : 0; tr[k].x.push(x[i]); tr[k].y.push(y[i]);
       }
-      var type = x.length > 4000 ? 'scattergl' : 'scatter';
+      var type = scType(x.length, 4000);
       return {
         data: levels.map(function (lv, k) {
           return { type: type, mode: 'markers', name: lv, x: tr[k].x, y: tr[k].y, marker: { color: cols[k], size: 3, opacity: 0.5 },
@@ -750,7 +811,7 @@ dialog.lightbox img { max-width: 96vw; max-height: 92vh; background: #fff; borde
         if (k === null || k === undefined) continue;
         tr[k].x.push(pcs.pc1[i]); tr[k].y.push(pcs.pc2[i]); tr[k].c.push(d.cells[i]);
       }
-      var type = pcs.pc1.length > 8000 ? 'scattergl' : 'scatter';
+      var type = scType(pcs.pc1.length);
       return {
         data: levels.map(function (lv, k) {
           if (!tr[k].x.length) return { type: 'scatter', mode: 'markers', x: [], y: [], name: lv };
@@ -786,10 +847,10 @@ dialog.lightbox img { max-width: 96vw; max-height: 92vh; background: #fff; borde
     }
     function draw() {
       var lv = m.levels, codes = m.codes, n = d.cells.length;
-      renderLegend(lv);
+      legendButtons(legendHost, lv, hidden, draw);
       plot(div, function (t) {
         var cols = catColors(lv.length, t);
-        var type = n > 8000 ? 'scattergl' : 'scatter';
+        var type = scType(n);
         var ord = range(n);
         var marker = {
           size: 4, opacity: ord.map(function (i) { return hidden[lv[codes[i]]] ? 0.04 : 0.8; }),
@@ -799,35 +860,17 @@ dialog.lightbox img { max-width: 96vw; max-height: 92vh; background: #fff; borde
         // Direct labels at cluster medians (identity never rests on colour alone).
         var xs = lv.map(function () { return []; }), ys = lv.map(function () { return []; });
         for (var i = 0; i < n; i++) { xs[codes[i]].push(d.x[i]); ys[codes[i]].push(d.y[i]); }
-        var c = CHROME[t], anns = [];
+        var anns = [];
         lv.forEach(function (name, k) {
           if (hidden[name] || !xs[k].length) return;
-          anns.push({ x: median(xs[k]), y: median(ys[k]), text: name, showarrow: false,
-            font: { size: 11, color: c.text },
-            bgcolor: t === 'light' ? 'rgba(252,252,251,0.7)' : 'rgba(26,26,25,0.7)' });
+          anns.push(centroidLabel(median(xs[k]), median(ys[k]), name, t));
         });
-        var L = baseLayout(t, {
-          xlab: d.reduction.toUpperCase() + ' 1', ylab: d.reduction.toUpperCase() + ' 2',
-          legend: false, dragmode: 'lasso', annotations: anns,
-          xaxis: { showgrid: false, zeroline: false },
-          yaxis: { showgrid: false, zeroline: false, scaleanchor: 'x' },
-          margin: { l: 48, r: 16, t: 8, b: 40 }
-        });
+        var L = embedLayout(t, d, { annotations: anns });
         L.uirevision = d.id + '|clusterview';
         return { data: [{ type: type, mode: 'markers', x: ord.map(function (i) { return d.x[i]; }),
           y: ord.map(function (i) { return d.y[i]; }), customdata: ord, text: text, hoverinfo: 'text',
           marker: marker, selected: { marker: { opacity: 1 } }, unselected: { marker: { opacity: 0.12 } } }],
           layout: L };
-      });
-    }
-    function renderLegend(lv) {
-      clear(legendHost);
-      var cols = catColors(lv.length, resolved());
-      lv.forEach(function (name, k) {
-        legendHost.appendChild(h('button', { type: 'button', 'aria-pressed': hidden[name] ? 'false' : 'true',
-          title: 'Toggle ' + name,
-          onclick: function () { hidden[name] = !hidden[name]; draw(); } },
-          h('span', { class: 'swatch', style: { background: cols[k] } }), name));
       });
     }
     // Bind the selection handlers *after* the first draw: a bare div only
@@ -902,7 +945,7 @@ dialog.lightbox img { max-width: 96vw; max-height: 92vh; background: #fff; borde
           slope = cov / vx; icept = sy / n - slope * (sx / n);
         }
       }
-      var type = d.cells.length > 4000 ? 'scattergl' : 'scatter';
+      var type = scType(d.cells.length, 4000);
       var data = levels.map(function (lv, k) {
         if (!tr[k].x.length) return { type: 'scatter', mode: 'markers', x: [], y: [], name: lv };
         return {
@@ -939,23 +982,54 @@ dialog.lightbox img { max-width: 96vw; max-height: 92vh; background: #fff; borde
 
   // Gene-gene correlation heatmap over the genes embedded in the report.
   function corrMatrix(div, corr) {
+    heatmapPlot(div, corr.values, corr.genes, corr.genes, { xaxis: { tickangle: 45 }, pad: 110 });
+  }
+
+  // ---- Shared builders ----------------------------------------------------------------
+  // Layout of every embedding scatter: lasso, no grid, square aspect.
+  function embedLayout(t, d, o) {
+    var name = d.reduction.toUpperCase();
+    return baseLayout(t, Object.assign({
+      xlab: name + ' 1', ylab: name + ' 2', legend: false, dragmode: 'lasso',
+      xaxis: { showgrid: false, zeroline: false },
+      yaxis: { showgrid: false, zeroline: false, scaleanchor: 'x' },
+      margin: { l: 48, r: 16, t: 8, b: 40 }
+    }, o || {}));
+  }
+  // Diverging blue-white-red scale (NES, correlations); `simple` keeps three stops.
+  function divScale(c, simple) {
+    return simple ? [[0, DIV[4]], [0.5, c.mid], [1, DIV[0]]]
+      : [[0, DIV[4]], [0.25, DIV[3]], [0.5, c.mid], [0.75, DIV[1]], [1, DIV[0]]];
+  }
+  // Correlation heatmap (r in [-1, 1]); gene names on both axes.
+  function heatmapPlot(div, z, xs, ys, o) {
     plot(div, function (t) {
-      var c = CHROME[t];
       return {
         data: [{
-          type: 'heatmap', z: corr.values, x: corr.genes, y: corr.genes,
-          zmin: -1, zmax: 1,
-          colorscale: [[0, DIV[4]], [0.25, DIV[3]], [0.5, c.mid], [0.75, DIV[1]], [1, DIV[0]]],
-          colorbar: { title: { text: 'r' }, thickness: 10, len: 0.6 },
-          xgap: 1, ygap: 1,
+          type: 'heatmap', z: z, x: xs, y: ys, zmin: -1, zmax: 1, colorscale: divScale(CHROME[t]),
+          colorbar: { title: { text: 'r' }, thickness: 10, len: 0.6 }, xgap: 1, ygap: 1,
           hovertemplate: '%{y} \u00d7 %{x}<br>r = %{z}<extra></extra>'
         }],
         layout: baseLayout(t, { legend: false,
-          xaxis: { type: 'category', automargin: true, tickangle: 45 },
+          xaxis: Object.assign({ type: 'category', automargin: true }, o.xaxis),
           yaxis: { type: 'category', autorange: 'reversed', automargin: true },
-          margin: { l: 110, r: 16, t: 8, b: 110 } })
+          margin: { l: o.pad, r: 16, t: 8, b: o.pad } })
       };
     });
+  }
+  // Toggle buttons for the levels of a categorical column; hidden = {level: true}.
+  function legendButtons(host, levels, hidden, redraw) {
+    clear(host);
+    var cols = catColors(levels.length, resolved());
+    levels.forEach(function (name, k) {
+      host.appendChild(h('button', { type: 'button', 'aria-pressed': hidden[name] ? 'false' : 'true', title: 'Toggle ' + name,
+        onclick: function () { hidden[name] = !hidden[name]; redraw(); } },
+        h('span', { class: 'swatch', style: { background: cols[k] } }), name));
+    });
+  }
+  var LABEL_BG = { light: 'rgba(252,252,251,0.7)', dark: 'rgba(26,26,25,0.7)' };
+  function centroidLabel(x, y, text, t) {
+    return { x: x, y: y, text: text, showarrow: false, font: { size: 11, color: CHROME[t].text }, bgcolor: LABEL_BG[t] };
   }
 
   // ------------------------------------------------------------------ tabs
@@ -964,6 +1038,8 @@ dialog.lightbox img { max-width: 96vw; max-height: 92vh; background: #fff; borde
   function card(title, hint, body) {
     return h('section', { class: 'card' }, h('header', null, h('h3', { text: title }), hint ? h('span', { class: 'muted small hint', text: hint }) : null), body);
   }
+  // A card whose body is several stacked parts (controls, plot, notes).
+  function tabCard(title, hint) { return card(title, hint, Array.prototype.slice.call(arguments, 2)); }
   function tablesOfKind(kinds) { return DATA.tables.filter(function (t) { return kinds.indexOf(t.kind) >= 0; }); }
   function figuresOf(tabId, group) { return DATA.figures.filter(function (f) { return f.tab === tabId && (group === undefined || (f.group || '') === group); }); }
     // Cards for a list of figure specs. Recognised kinds:
@@ -983,9 +1059,8 @@ dialog.lightbox img { max-width: 96vw; max-height: 92vh; background: #fff; borde
       if (f.kind === 'escape_projection') return escapeProjectionCard(f, cls);
       if (f.kind === 'corr_table_heatmap') return corrTableCard(f, cls);
       var box = plotBox(cls || '');
-      var c = card(f.title, f.group || '', box);
-      setTimeout(function () { specPlot(box, f.spec); }, 0);
-      return c;
+      whenVisible(box, function () { specPlot(box, figData(f).spec); });
+      return card(f.title, f.group || '', box);
     });
   }
 
@@ -999,12 +1074,8 @@ dialog.lightbox img { max-width: 96vw; max-height: 92vh; background: #fff; borde
       f.pathways.map(function (p) { return h('option', { value: p, text: p }); }));
     var box = plotBox(cls || 'tall');
     var desc = h('p', { class: 'note gsea-desc' });
-    var card = h('section', { class: 'card' },
-      h('header', null,
-        h('h3', { text: f.title }),
-        h('span', { class: 'muted small hint', text: f.group || '' })),
-      h('div', { class: 'toolbar' }, h('label', { class: 'field' }, 'Pathway', sel)),
-      box, desc);
+    var card = tabCard(f.title, f.group || '',
+      h('div', { class: 'toolbar' }, h('label', { class: 'field' }, 'Pathway', sel)), box, desc);
     var draw = function () {
       var ds = dsAt(f.dataset_index);
       var m = ds.meta[f.grouping_col];
@@ -1014,7 +1085,7 @@ dialog.lightbox img { max-width: 96vw; max-height: 92vh; background: #fff; borde
         return;
       }
       var lv = m.levels, codes = m.codes, n = ds.cells.length;
-      var pw = f.by_pathway[sel.value];
+      var pw = figData(f).by_pathway[sel.value];
       if (!pw) { showNote(box, 'No data for this pathway.'); return; }
       var map = {};
       pw.groups.forEach(function (g, k) { map[g] = { NES: pw.NES[k], padj: pw.padj[k] }; });
@@ -1032,7 +1103,7 @@ dialog.lightbox img { max-width: 96vw; max-height: 92vh; background: #fff; borde
       }).join(' \u00b7 ');
       plot(box, function (t) {
         var c = CHROME[t];
-        var type = n > 8000 ? 'scattergl' : 'scatter';
+        var type = scType(n);
         var data = [{
           type: type, mode: 'markers', x: ds.x, y: ds.y, customdata: ds.cells,
           text: ds.cells.map(function (cname, i) {
@@ -1043,24 +1114,17 @@ dialog.lightbox img { max-width: 96vw; max-height: 92vh; background: #fff; borde
           marker: {
             size: 4, opacity: 0.85,
             color: vals, cmin: -lim, cmax: lim,
-            colorscale: [[0, DIV[4]], [0.5, c.mid], [1, DIV[0]]],
+            colorscale: divScale(c, true),
             colorbar: { title: { text: 'NES' }, thickness: 10, len: 0.6 }
           }
         }];
-        var L = baseLayout(t, {
-          xlab: ds.reduction.toUpperCase() + ' 1',
-          ylab: ds.reduction.toUpperCase() + ' 2',
-          legend: false, dragmode: 'lasso',
-          xaxis: { showgrid: false, zeroline: false },
-          yaxis: { showgrid: false, zeroline: false, scaleanchor: 'x' },
-          margin: { l: 48, r: 16, t: 8, b: 40 }
-        });
+        var L = embedLayout(t, ds);
         L.uirevision = ds.id + '|' + sel.value;
         return { data: data, layout: L };
       });
     };
     sel.addEventListener('change', draw);
-    setTimeout(draw, 0);
+    whenVisible(box, draw);
     return card;
   }
 
@@ -1122,10 +1186,7 @@ dialog.lightbox img { max-width: 96vw; max-height: 92vh; background: #fff; borde
     lvSel.addEventListener('change', function () { syncFromSelect(); draw(); });
     var drawSoon = rafThrottle(function () { draw(); });
     // -------------------------------------------------------------------------
-    var card = h('section', { class: 'card' },
-      h('header', null,
-        h('h3', { text: f.title }),
-        h('span', { class: 'muted small hint', text: (f.group || '') + ' - per-cell pathway scores, colour = low to high' })),
+    var card = tabCard(f.title, (f.group || '') + ' - per-cell pathway scores, colour = low to high',
       h('div', { class: 'toolbar' },
         h('label', { class: 'field' }, 'Pathway', sel),
         catSel ? h('label', { class: 'field' }, 'Subcluster column', catSel) : null,
@@ -1155,7 +1216,7 @@ dialog.lightbox img { max-width: 96vw; max-height: 92vh; background: #fff; borde
       if (zmax - zmin < 1e-9) { zmax = zmin + 1; }
       var shown = keep ? (function () { var c = 0; for (var q = 0; q < n; q++) if (keep[q]) c++; return c; })() : n;
       plot(box, function (t) {
-        var type = n > 8000 ? 'scattergl' : 'scatter';
+        var type = scType(n);
         var xs = [], ys = [], text = [], cd = [], vals = [];
         for (var i = 0; i < n; i++) {
           if (keep && !keep[i]) continue;
@@ -1172,14 +1233,7 @@ dialog.lightbox img { max-width: 96vw; max-height: 92vh; background: #fff; borde
             colorbar: { title: { text: 'Score' }, thickness: 10, len: 0.6 }
           }
         }];
-        var L = baseLayout(t, {
-          xlab: ds.reduction.toUpperCase() + ' 1',
-          ylab: ds.reduction.toUpperCase() + ' 2',
-          legend: false, dragmode: 'lasso',
-          xaxis: { showgrid: false, zeroline: false },
-          yaxis: { showgrid: false, zeroline: false, scaleanchor: 'x' },
-          margin: { l: 48, r: 16, t: 8, b: 40 }
-        });
+        var L = embedLayout(t, ds);
         L.title = { text: (chosen !== null ? chosen + ' only \u00b7 ' + fmtInt(shown) + ' of ' + fmtInt(n) + ' cells' : 'All cells \u00b7 ' + fmtInt(n) + ' cells'), font: { size: 12 }, x: 0, xanchor: 'left', y: 0.995, yanchor: 'top' };
         L.uirevision = ds.id + '|escape|' + col + '|' + (chosen === null ? 'all' : chosen);
         return { data: data, layout: L };
@@ -1187,7 +1241,7 @@ dialog.lightbox img { max-width: 96vw; max-height: 92vh; background: #fff; borde
     };
     sel.addEventListener('change', draw);
     fillLevels();
-    setTimeout(draw, 0);
+    whenVisible(box, draw);
     return card;
   }
 
@@ -1196,63 +1250,51 @@ dialog.lightbox img { max-width: 96vw; max-height: 92vh; background: #fff; borde
   // per (comparison, unit, grouping); a method dropdown (Pearson / Spearman)
   // and a scope dropdown (Global + each cluster | condition) pick the matrix.
   function corrTableCard(f, cls) {
-    var methods = f.methods || (f.data || []).map(function (m) { return m.method; });
-    var mSel = h('select', { 'aria-label': 'Method' },
-      methods.map(function (m, i) { return h('option', { value: i, text: m }); }));
+    var methods = f.methods || [];
+    var mSel = h('select', { 'aria-label': 'Method' }, options(range(methods.length), function (i) { return methods[i]; }));
     var sSel = h('select', { 'aria-label': 'Group' });
     var box = plotBox(cls || 'tall');
-    var card = h('section', { class: 'card' },
-      h('header', null,
-        h('h3', { text: f.title }),
-        h('span', { class: 'muted small hint', text: f.group || '' })),
+    var card = tabCard(f.title, f.group || '',
       h('div', { class: 'toolbar' },
         h('label', { class: 'field' }, 'Method', mSel),
         h('label', { class: 'field' }, 'Group', sSel)),
       box);
     function current() {
-      var m = (f.data || [])[+mSel.value];
+      var m = (figData(f).data || [])[+mSel.value];
       return m && m.scopes && m.scopes[+sSel.value] ? m : null;
     }
     var draw = function () {
       var m = current();
       if (!m) { showNote(box, 'No correlation matrix available.'); return; }
       var sc = m.scopes[+sSel.value];
-      plot(box, function (t) {
-        var c = CHROME[t];
-        return {
-          data: [{
-            type: 'heatmap', z: sc.values, x: m.genes_y, y: m.genes_x,
-            zmin: -1, zmax: 1,
-            colorscale: [[0, DIV[4]], [0.25, DIV[3]], [0.5, c.mid], [0.75, DIV[1]], [1, DIV[0]]],
-            colorbar: { title: { text: 'r' }, thickness: 10, len: 0.6 },
-            xgap: 1, ygap: 1,
-            hovertemplate: '%{y} \u00d7 %{x}<br>r = %{z}<extra></extra>'
-          }],
-          layout: baseLayout(t, {
-            legend: false,
-            xaxis: { type: 'category', automargin: true },
-            yaxis: { type: 'category', autorange: 'reversed', automargin: true },
-            margin: { l: 90, r: 16, t: 8, b: 90 }
-          })
-        };
-      });
+      heatmapPlot(box, sc.values, m.genes_y, m.genes_x, { pad: 90 });
     };
-    mSel.addEventListener('change', function () {
-      var m = (f.data || [])[+mSel.value];
-      clear(sSel);
-      (m ? m.scopes : []).forEach(function (sc, i) { sSel.appendChild(h('option', { value: i, text: sc.scope })); });
-      draw();
-    });
+    var fillScopes = function () {
+      var m = (figData(f).data || [])[+mSel.value], sc = m ? m.scopes : [];
+      fillSelect(sSel, range(sc.length), function (i) { return sc[i].scope; });
+    };
+    mSel.addEventListener('change', function () { fillScopes(); draw(); });
     sSel.addEventListener('change', draw);
-    // initialise the scope options for the default method
-    (function () {
-      var m = (f.data || [])[+mSel.value];
-      (m ? m.scopes : []).forEach(function (sc, i) { sSel.appendChild(h('option', { value: i, text: sc.scope })); });
-    })();
-    setTimeout(draw, 0);
+    // the scope list and the first draw wait until the card is on screen (its
+    // matrices are decoded then, not when the tab is opened)
+    whenVisible(box, function () { fillScopes(); draw(); });
     return card;
   }
 
+  // A card with a select of tables and a tableView of the chosen one.
+  // o: field (label), aria, view(T) -> tableView options.
+  function tableBrowser(title, hint, sets, o) {
+    var host = h('div');
+    var sel = h('select', { 'aria-label': o.aria || o.field, style: { maxWidth: 'min(520px, 100%)' } },
+      options(range(sets.length), function (i) { return sets[i].label; }));
+    var show = function () {
+      clear(host); var T = sets[+sel.value];
+      tableView(host, T, o.view ? o.view(T) : { filename: T.id });
+    };
+    sel.addEventListener('change', show);
+    show();
+    return card(title, hint, h('div', null, h('label', { class: 'field' }, o.field, sel), host));
+  }
   function nav(id) { activate(id, true); }
   function pickCol(T, cands) { for (var i = 0; i < cands.length; i++) if (T.cols.indexOf(cands[i]) >= 0) return cands[i]; return null; }
   var RUN = (DATA.settings && DATA.settings.run) || {};
@@ -1277,8 +1319,7 @@ dialog.lightbox img { max-width: 96vw; max-height: 92vh; background: #fff; borde
     root.appendChild(h('div', { class: 'tiles' }, tiles.filter(function (t) { return S[t[0]] !== null && S[t[0]] !== undefined; }).map(function (t) {
       return h('div', { class: 'tile' }, h('div', { class: 'v', text: fmtInt(S[t[0]]) }), h('div', { class: 'l', text: t[1] }));
     })));
-    var left = [], right = [];
-    figuresOf('overview').forEach(function (f) { var b = plotBox('short'); left.push(card(f.title, f.group || '', b)); setTimeout(function () { specPlot(b, f.spec); }, 0); });
+    var left = figureCards(figuresOf('overview'), 'short'), right = [];
     if (DATA.datasets.length) {
       var dsRows = DATA.datasets.map(function (d) { return d; });
       left.push(card('Datasets', 'objects saved by the run', (function () {
@@ -1363,14 +1404,14 @@ dialog.lightbox img { max-width: 96vw; max-height: 92vh; background: #fff; borde
         var row = h('div', { class: 'grid g3' });
         metrics.forEach(function (m) {
           var b = plotBox('short'); row.appendChild(b);
-          setTimeout(function () { violin(b, d, d.meta[m].values, g, m, m); }, 0);
+          violin(b, d, d.meta[m].values, g, m, m);
         });
         host.appendChild(row);
         if (d.meta.nCount_RNA && d.meta.nCount_RNA.type === 'num') {
           var sc = h('div', { class: 'grid g2' });
           ['percent.mt', 'nFeature_RNA'].filter(function (m) { return d.meta[m] && d.meta[m].type === 'num'; }).forEach(function (m) {
             var b = plotBox('short'); sc.appendChild(b);
-            setTimeout(function () { scatterQC(b, d, 'nCount_RNA', m, g); }, 0);
+            scatterQC(b, d, 'nCount_RNA', m, g);
           });
           host.appendChild(sc);
         }
@@ -1392,8 +1433,10 @@ dialog.lightbox img { max-width: 96vw; max-height: 92vh; background: #fff; borde
 
   // ---- Clustering (Loupe "clusters"-style overview: elbow + PCA + clusters) ----
   tab('clustering', 'Clustering', function () {
-    return DATA.datasets.some(function (d) { return d.pca && d.pca.dims && d.pca.dims.length > 1; }) ||
-      DATA.datasets.some(function (d) { return catCols(d).length > 0; });
+    // heads only: categorical columns are those with exact counts in `facts`
+    return DATA.datasets.some(function (d) {
+      return (d.pca && d.pca.dims && d.pca.dims.length > 1) || (d.facts && d.facts.counts && Object.keys(d.facts.counts).length > 0);
+    });
   }, function (root) {
     if (!DATA.datasets.length) { root.appendChild(emptyNote('No datasets in this report.')); return; }
     root.appendChild(guide(h('span', null, 'How to read: the ', h('b', { text: 'elbow plot' }), ' shows the standard deviation of each principal component \u2014 clustering uses the components up to the shaded bend, where the curve flattens. On the ', h('b', { text: 'UMAP and PCA panels' }), ' each colour is one group of the selected column; compact, well-separated colours mean distinct populations. The ', h('b', { text: 'size bars' }), ' give cell counts per group (exact counts over all cells).')));
@@ -1431,17 +1474,15 @@ dialog.lightbox img { max-width: 96vw; max-height: 92vh; background: #fff; borde
               h('p', { class: 'note', text: d.pca.cluster_reduction && d.pca.cluster_reduction !== 'pca'
                 ? 'Clustering ran on Harmony-corrected dimensions (' + d.pca.cluster_reduction + '); the elbow below is the raw PCA of this object, so treat it as indicative.'
                 : 'Clustering and this elbow use the same PCA space.' })))));
-        setTimeout(function () { elbowPlot(elbowBox, d.pca, { used_from: d.pca.used_from, used_to: d.pca.used_to, used_var_pct: d.pca.used_var_pct }); }, 0);
+        elbowPlot(elbowBox, d.pca, { used_from: d.pca.used_from, used_to: d.pca.used_to, used_var_pct: d.pca.used_var_pct });
       }
       // Row 2: cluster UMAP + PCA scatter, both coloured by the cluster column.
-      var colSel = h('select', { 'aria-label': 'Colour clusters by' },
-        cats.map(function (c) { return h('option', { value: c, text: c }); }));
+      var colSel = h('select', { 'aria-label': 'Colour clusters by' }, options(cats));
       colSel.value = clusterCol;
       colSel.addEventListener('change', function () { lastClusterCol = colSel.value; draw(); });
       var umapBox = plotBox('tall'), legend = h('div', { class: 'legend' }), selRead = h('div');
       var pcaBox = plotBox('tall');
-      var pcaSel = h('select', { 'aria-label': 'Colour PCA by' },
-        cats.map(function (c) { return h('option', { value: c, text: c }); }));
+      var pcaSel = h('select', { 'aria-label': 'Colour PCA by' }, options(cats));
       pcaSel.value = clusterCol;
       pcaSel.addEventListener('change', function () { pcaScatter(pcaBox, d, { color: pcaSel.value }); });
       host.appendChild(h('div', { class: 'grid g2' },
@@ -1453,12 +1494,9 @@ dialog.lightbox img { max-width: 96vw; max-height: 92vh; background: #fff; borde
           h('div', null,
             h('div', { class: 'toolbar' }, h('label', { class: 'field' }, 'Colour by', pcaSel)),
             pcaBox))));
-      if (d.pcs && d.pcs.pc1 && d.pcs.pc1.length) {
-        setTimeout(function () { pcaScatter(pcaBox, d, { color: pcaSel.value }); }, 0);
-      } else {
-        setTimeout(function () { showNote(pcaBox, 'PC coordinates are not embedded for this dataset.'); }, 0);
-      }
-      setTimeout(function () { clusterUmap(umapBox, legend, selRead, d, clusterCol); }, 0);
+      if (d.pcs && d.pcs.pc1 && d.pcs.pc1.length) pcaScatter(pcaBox, d, { color: pcaSel.value });
+      else showNote(pcaBox, 'PC coordinates are not embedded for this dataset.');
+      clusterUmap(umapBox, legend, selRead, d, clusterCol);
       // Row 3: cluster sizes (exact counts when the run saved them).
       var sizeBox = plotBox('short'), sizeNote = h('p', { class: 'note' });
       var res = groupSizeBars(sizeBox, d, clusterCol);
@@ -1489,7 +1527,7 @@ dialog.lightbox img { max-width: 96vw; max-height: 92vh; background: #fff; borde
       var pathways = (d.pathway_cols || []).filter(function (k) { return nums.indexOf(k) >= 0; });
       nums = nums.filter(function (k) { return pathways.indexOf(k) < 0; });
       clear(colorSel);
-      var add = function (label, items) { if (items.length) colorSel.appendChild(h('optgroup', { label: label }, items.map(function (k) { return h('option', { value: k, text: k }); }))); };
+      var add = function (label, items) { if (items.length) colorSel.appendChild(h('optgroup', { label: label }, options(items))); };
       add('Categories', cats); add('QC & numeric', nums); add('Pathway scores', pathways); add('Genes', genes);
       colorSel.value = preferredGroup(d, cats) || (nums[0] || genes[0]);
       hidden = {}; sel = []; selSet = null; cache = {};
@@ -1521,7 +1559,7 @@ dialog.lightbox img { max-width: 96vw; max-height: 92vh; background: #fff; borde
       var P = prep(d, key), n = d.cells.length;
       renderLegend(P.levels);
       plot(plotDiv, function (t) {
-        var c = CHROME[t], cols = P.isCat ? catColors(P.levels.length, t) : null;
+        var cols = P.isCat ? catColors(P.levels.length, t) : null;
         var marker = { size: +size.value };
         if (P.isCat) {
           var codes = d.meta[key].codes;
@@ -1533,7 +1571,7 @@ dialog.lightbox img { max-width: 96vw; max-height: 92vh; background: #fff; borde
           marker.colorbar = { title: { text: key }, thickness: 10, len: 0.6 };
         }
         var trace = {
-          type: n > 8000 ? 'scattergl' : 'scatter', mode: 'markers', x: P.x, y: P.y,
+          type: scType(n), mode: 'markers', x: P.x, y: P.y,
           customdata: P.ord, marker: marker, hoverinfo: 'text', text: P.text,
           selected: { marker: { opacity: 1 } }, unselected: { marker: { opacity: 0.12 } }
         };
@@ -1541,10 +1579,9 @@ dialog.lightbox img { max-width: 96vw; max-height: 92vh; background: #fff; borde
         var anns = [];
         Object.keys(P.centers).forEach(function (lv) {
           if (hidden[lv]) return;
-          anns.push({ x: P.centers[lv][0], y: P.centers[lv][1], text: lv, showarrow: false, font: { size: 11, color: c.text }, bgcolor: t === 'light' ? 'rgba(252,252,251,0.7)' : 'rgba(26,26,25,0.7)' });
+          anns.push(centroidLabel(P.centers[lv][0], P.centers[lv][1], lv, t));
         });
-        var L = baseLayout(t, { xlab: d.reduction.toUpperCase() + ' 1', ylab: d.reduction.toUpperCase() + ' 2', legend: false, annotations: anns, dragmode: 'lasso',
-          xaxis: { showgrid: false, zeroline: false }, yaxis: { showgrid: false, zeroline: false, scaleanchor: 'x' }, margin: { l: 48, r: 16, t: 8, b: 40 } });
+        var L = embedLayout(t, d, { annotations: anns });
         L.uirevision = d.id;
         return { data: [trace], layout: L };
       });
@@ -1562,13 +1599,7 @@ dialog.lightbox img { max-width: 96vw; max-height: 92vh; background: #fff; borde
     var lastLevels = [];
     function renderLegend(levels) {
       lastLevels = levels;
-      clear(legend);
-      if (!levels.length) return;
-      var cols = catColors(levels.length, resolved());
-      levels.forEach(function (lv, k) {
-        legend.appendChild(h('button', { type: 'button', 'aria-pressed': hidden[lv] ? 'false' : 'true', title: 'Toggle ' + lv,
-          onclick: function () { hidden[lv] = !hidden[lv]; draw(); } }, h('span', { class: 'swatch', style: { background: cols[k] } }), lv));
-      });
+      legendButtons(legend, levels, hidden, draw);
     }
     var groupSel = h('select', { 'aria-label': 'Break selection down by' });
     var groupChoice = null;
@@ -1584,7 +1615,7 @@ dialog.lightbox img { max-width: 96vw; max-height: 92vh; background: #fff; borde
       selBody.appendChild(h('p', null, h('strong', { text: fmtInt(sel.length) }), ' cells selected (' + (100 * sel.length / n).toFixed(1) + '% of ' + fmtInt(n) + ')'));
       var cats = catCols(d);
       if (cats.length) {
-        clear(groupSel); cats.forEach(function (c) { groupSel.appendChild(h('option', { value: c, text: c })); });
+        fillSelect(groupSel, cats);
         groupSel.value = groupChoice && cats.indexOf(groupChoice) >= 0 ? groupChoice : preferredGroup(d, cats);
         selBody.appendChild(h('label', { class: 'field' }, 'Break down by', groupSel));
         var m = d.meta[groupSel.value], cnt = m.levels.map(function () { return 0; }), tot = cnt.slice();
@@ -1649,7 +1680,7 @@ dialog.lightbox img { max-width: 96vw; max-height: 92vh; background: #fff; borde
     function fill() {
       var d = ds(), g = geneNames(d);
       clear(dl); g.forEach(function (x) { dl.appendChild(h('option', { value: x })); });
-      clear(groupSel); catCols(d).forEach(function (c) { groupSel.appendChild(h('option', { value: c, text: c })); });
+      fillSelect(groupSel, catCols(d));
       groupSel.value = preferredGroup(d) || '';
       geneIn.value = (d.default_genes && d.default_genes[0]) || g[0] || '';
       multi.value = (d.default_genes && d.default_genes.length ? d.default_genes : g).slice(0, 10).join(', ');
@@ -1686,15 +1717,13 @@ dialog.lightbox img { max-width: 96vw; max-height: 92vh; background: #fff; borde
         var d = ds(), genes = geneNames(d);
         if (genes.length < 2) { showNote(scBox, 'Only ' + genes.length + ' gene(s) embedded in this report; the correlation view needs at least two.'); showNote(mxBox, ''); return false; }
         var fillSel = function (sel, preferred) {
-          clear(sel);
-          genes.forEach(function (g) { sel.appendChild(h('option', { value: g, text: g })); });
+          fillSelect(sel, genes);
           sel.value = genes.indexOf(preferred) >= 0 ? preferred : genes[0];
         };
         // Default pair: the first two default genes, or the first two embedded.
         var dg = (d.default_genes && d.default_genes.length >= 2) ? d.default_genes : genes.slice(0, 2);
         fillSel(xSel, dg[0]); fillSel(ySel, dg[1]);
-        clear(colorSel);
-        catCols(d).forEach(function (c) { colorSel.appendChild(h('option', { value: c, text: c })); });
+        fillSelect(colorSel, catCols(d));
         colorSel.value = preferredGroup(d) || '';
         return true;
       };
@@ -1719,13 +1748,7 @@ dialog.lightbox img { max-width: 96vw; max-height: 92vh; background: #fff; borde
     if (figs.length) root.appendChild(h('div', { class: 'mt grid g2' }, figureCards(figs)));
     var corrTables = tablesOfKind(['correlation']);
     if (corrTables.length) {
-      var host = h('div');
-      var sel = h('select', { 'aria-label': 'Correlation table', style: { maxWidth: 'min(520px, 100%)' } },
-        corrTables.map(function (t, i) { return h('option', { value: i, text: t.label }); }));
-      var show = function () { clear(host); var T = corrTables[+sel.value]; tableView(host, T, { filename: T.id }); };
-      sel.addEventListener('change', show);
-      root.appendChild(h('div', { class: 'mt' }, card('Correlation tables', 'the long-format tables behind the heatmaps above', h('div', null, h('label', { class: 'field' }, 'Table', sel), host))));
-      show();
+      root.appendChild(h('div', { class: 'mt' }, tableBrowser('Correlation tables', 'the long-format tables behind the heatmaps above', corrTables, { field: 'Table', aria: 'Correlation table' })));
     } else if (!hasGenes && !figs.length) {
       root.appendChild(notice('No correlation output: set genes$corr_genes_x / corr_genes_y in the configuration to compute gene-set correlations, or embed genes in the report.'));
     }
@@ -1817,11 +1840,9 @@ dialog.lightbox img { max-width: 96vw; max-height: 92vh; background: #fff; borde
     root.appendChild(h('div', { class: 'grid g2' }, figureCards(figuresOf('enrichment'), 'tall')));
     var sets = tablesOfKind(['gsea', 'escape']);
     if (sets.length) {
-      var host = h('div'), sel = h('select', { 'aria-label': 'Table', style: { maxWidth: 'min(520px, 100%)' } }, sets.map(function (t, i) { return h('option', { value: i, text: t.label }); }));
-      var show = function () { clear(host); var T = sets[+sel.value]; tableView(host, T, { filename: T.id, sort: T.cols.indexOf('padj') >= 0 ? ['padj', 'asc'] : null }); };
-      sel.addEventListener('change', show);
-      root.appendChild(h('div', { class: 'mt' }, card('Enrichment tables', null, h('div', null, h('label', { class: 'field' }, 'Table', sel), host))));
-      show();
+      root.appendChild(h('div', { class: 'mt' }, tableBrowser('Enrichment tables', null, sets, { field: 'Table', view: function (T) {
+        return { filename: T.id, sort: T.cols.indexOf('padj') >= 0 ? ['padj', 'asc'] : null };
+      } })));
     }
     var imgs = DATA.images.filter(function (i) { return /^(Escape_Heatmap_|GSEA_Projection_)/.test(i.label); });
     if (imgs.length) root.appendChild(h('div', { class: 'mt' }, card('Enrichment figures', 'GSEA projections show group-level NES repeated across cells, not per-cell scores', gallery(imgs, false))));
@@ -1837,12 +1858,12 @@ dialog.lightbox img { max-width: 96vw; max-height: 92vh; background: #fff; borde
       var sizeSel = h('select', { 'aria-label': 'Column' }), sizeHost = h('div');
       var fill = function () {
         var d = ds(), cats = catCols(d);
-        [stackSel, xSel].forEach(function (s) { clear(s); cats.forEach(function (c) { s.appendChild(h('option', { value: c, text: c })); }); });
+        [stackSel, xSel].forEach(function (s) { fillSelect(s, cats); });
         stackSel.value = preferredGroup(d, cats) || '';
         var alt = cats.filter(function (c) { return c !== stackSel.value; });
         xSel.value = alt.indexOf('condition') >= 0 ? 'condition' : (alt.indexOf('orig.ident') >= 0 ? 'orig.ident' : (alt[0] || cats[0] || ''));
         var cc = (d.facts && d.facts.counts) || {};
-        clear(sizeSel); Object.keys(cc).forEach(function (c) { sizeSel.appendChild(h('option', { value: c, text: c })); });
+        fillSelect(sizeSel, Object.keys(cc));
         sizeSel.value = Object.keys(cc).indexOf(stackSel.value) >= 0 ? stackSel.value : (Object.keys(cc)[0] || '');
       };
       var draw = function () {
@@ -1879,24 +1900,18 @@ dialog.lightbox img { max-width: 96vw; max-height: 92vh; background: #fff; borde
     var figs = figuresOf('composition');
     if (figs.length) root.appendChild(h('div', { class: 'grid g2 mt' }, figureCards(figs)));
     var pt = tablesOfKind(['prop_test']);
-    if (pt.length) {
-      var host = h('div'), sel = h('select', { 'aria-label': 'Proportion test' }, pt.map(function (t, i) { return h('option', { value: i, text: t.label }); }));
-      var show = function () { clear(host); var T = pt[+sel.value]; tableView(host, T, { filename: T.id }); };
-      sel.addEventListener('change', show);
-      root.appendChild(h('div', { class: 'mt' }, card('Proportion tests (scProportionTest)', null, h('div', null, h('label', { class: 'field' }, 'Test', sel), host))));
-      show();
-    }
+    if (pt.length) root.appendChild(h('div', { class: 'mt' }, tableBrowser('Proportion tests (scProportionTest)', null, pt, { field: 'Test', aria: 'Proportion test' })));
   });
 
   // ---- All tables
   tab('tables', 'Tables', function () { return DATA.tables.length > 0; }, function (root) {
     root.appendChild(guide(h('span', null, 'How to read: pick a ', h('b', { text: 'kind' }), ' and a table \u2014 these are exactly the TSV files the pipeline wrote, so column names and rows match the results folder. Use the filter box to find a gene or group, sort by clicking a column header, and ', h('b', { text: 'Download CSV' }), ' to export what you see. Very large tables are truncated here; the file on disk is complete.')));
     var kinds = uniq(DATA.tables.map(function (t) { return t.kind; }));
-    var kindSel = h('select', { 'aria-label': 'Kind' }, kinds.map(function (k) { return h('option', { value: k, text: (DATA.kind_labels[k] || k) + ' (' + DATA.tables.filter(function (t) { return t.kind === k; }).length + ')' }); }));
+    var kindSel = h('select', { 'aria-label': 'Kind' }, options(kinds, function (k) { return (DATA.kind_labels[k] || k) + ' (' + DATA.tables.filter(function (t) { return t.kind === k; }).length + ')'; }));
     var tSel = h('select', { 'aria-label': 'Table', style: { maxWidth: 'min(520px, 100%)' } }), host = h('div');
     var list = function () {
-      clear(tSel);
-      DATA.tables.forEach(function (t, i) { if (t.kind === kindSel.value) tSel.appendChild(h('option', { value: i, text: t.label })); });
+      var ids = range(DATA.tables.length).filter(function (i) { return DATA.tables[i].kind === kindSel.value; });
+      fillSelect(tSel, ids, function (i) { return DATA.tables[i].label; });
       show();
     };
     var show = function () {
@@ -1912,13 +1927,10 @@ dialog.lightbox img { max-width: 96vw; max-height: 92vh; background: #fff; borde
   });
 
   // ---- Gallery
-  var lightbox = null, io = null;
+  var lightbox = null;
   function lazyImg(img, im) {
     img.setAttribute('data-pending', '');
-    var load = function () { img.src = imgSrc(im); img.removeAttribute('data-pending'); };
-    if (!('IntersectionObserver' in window)) { load(); return img; }
-    if (!io) io = new IntersectionObserver(function (es) { es.forEach(function (e) { if (e.isIntersecting) { io.unobserve(e.target); e.target._load(); } }); }, { rootMargin: '300px' });
-    img._load = load; io.observe(img);
+    whenVisible(img, function () { img.src = imgSrc(im); img.removeAttribute('data-pending'); });
     return img;
   }
   function gallery(images, withFilters) {
@@ -1958,9 +1970,9 @@ dialog.lightbox img { max-width: 96vw; max-height: 92vh; background: #fff; borde
   });
 
   // ---- Files
-  tab('files', 'Files', function () { return DATA.files && DATA.files.rel && DATA.files.rel.length > 0; }, function (root) {
+  tab('files', 'Files', function () { return DATA.files && DATA.files.n > 0; }, function (root) {
     root.appendChild(guide(h('span', null, 'How to read: the complete list of result files with kind, category and size \u2014 file names link to the actual files while this report sits next to the results folder (the links break if the report is moved away). Use this to find which TSV / RDS / PNG backs any view in the other tabs.')));
-    var F = DATA.files;
+    var F = lazyFields(DATA.files, 'sr-files');
     var T = makeTable(['file', 'kind', 'category', 'size'], { file: F.rel, kind: F.kind, category: F.category, size: F.size });
     var host = h('div');
     tableView(host, T, { filename: 'sparks_files', pageSize: 50, render: {
@@ -1972,7 +1984,7 @@ dialog.lightbox img { max-width: 96vw; max-height: 92vh; background: #fff; borde
   // ---- Run
   tab('run', 'Run', function () { return true; }, function (root) {
     root.appendChild(guide(h('span', null, 'How to read: the audit trail of the run \u2014 ', h('b', { text: 'diagnostics' }), ' lists warnings, errors and analyses skipped (with the reason), the ', h('b', { text: 'configuration used' }), ' records every setting the run actually applied, and the ', h('b', { text: 'log tail' }), ' and ', h('b', { text: 'session info' }), ' capture how the run ended and with which package versions.')));
-    var R = DATA.run, blocks = [];
+    var R = lazyFields(DATA.run, 'sr-run'), blocks = [];
     var D = R.diagnostics;
     if (D && D.message && D.message.length) {
       var hd = h('div');

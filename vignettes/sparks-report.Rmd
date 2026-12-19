@@ -1,0 +1,101 @@
+---
+title: "The SPARKS interactive HTML report"
+output: rmarkdown::html_vignette
+vignette: >
+  %\VignetteIndexEntry{The SPARKS interactive HTML report}
+  %\VignetteEngine{knitr::rmarkdown}
+  %\VignetteEncoding{UTF-8}
+---
+
+```{r setup, include = FALSE}
+knitr::opts_chunk$set(collapse = TRUE, comment = "#>", eval = FALSE)
+```
+
+At the end of a run SPARKS writes **one self-contained HTML report**,
+`SPARKS_all_results.html`, that gathers every result of the run (QC,
+embeddings, genes, markers and DE, enrichment, composition, correlations, all
+tables, all figures, the run log) in tabs with interactive plotly figures. It
+needs no server, no network and no companion files: send it to a collaborator
+or open it from a shared drive.
+
+## Building a report
+
+```{r build}
+library(SPARKS)
+
+# a synthetic results folder (no dataset needed)
+demo <- sparks_demo_results(tempfile("sparks_demo_"))
+sparks_report(demo)                    # writes <demo>/SPARKS_all_results.html
+
+# on your own run
+sparks_report("results")
+sparks_report("results", max_cells = 50000, embed_images = FALSE)
+```
+
+`sparks_report()` needs the optional packages `plotly`, `htmltools`, `jsonlite`
+and `base64enc`. The pipeline calls it for you once every comparison group has
+finished, and the Shiny app previews it on its **Reports** page.
+
+## Why large reports open quickly
+
+A report can hold tens of thousands of cells, hundreds of tables and dozens of
+figures. Opening it stays fast because the page only does the work that is
+visible:
+
+* **A small index.** Only a few kB of JSON (labels, counts, options) is parsed
+  when the file opens. Datasets, tables, figure specifications, figure images,
+  the file list and the run information each sit in their own inert data block
+  (`sd-*`, `sf-*`, `sr-*`, `si-*`) and are decoded the first time they are
+  shown.
+* **Tabs are built when opened**, not at load.
+* **Plots are drawn when they scroll into view.** A tab with fifteen figures
+  draws the few you can see; the others are drawn as you reach them. Plots in
+  hidden tabs wait for the tab to be shown, and a theme change reaches them when
+  they are eventually drawn.
+* **Images** are loaded the same way.
+
+Nothing is removed by this: every figure, control, table and export is still
+there, drawn on demand.
+
+## What is in each tab
+
+| Tab | Content |
+|---|---|
+| Overview | Headline numbers, overview figures, top markers, run details, jump links |
+| QC | Per-sample QC, doublets, barcode diagnostics, violins and scatters |
+| Clustering | Elbow and PCA plots, cluster UMAP with a lasso selection, legend toggles |
+| Embedding | Any embedding coloured by a metadata column or a gene, with lasso selection |
+| Genes | Violin and dot plots for the embedded genes |
+| Correlation | Gene-gene matrices, scatter plots and the pipeline correlation tables |
+| Markers & DE | Marker and DE tables, live volcano plot, per-group summaries |
+| Enrichment | GSEA and pathway-score figures, projections on the embedding, tables |
+| Composition | Cell-type proportions and proportion tests |
+| Tables, Figures, Files, Run | Every table (sortable, CSV export), the figure gallery, the file index, the configuration, warnings and log |
+
+Light, dark and automatic themes are available from the header button, and the
+URL hash remembers the open tab.
+
+## Configuring size and content
+
+Pass arguments to `sparks_report()` or add a `report:` block to the pipeline
+configuration:
+
+```yaml
+report:
+  title:           ~       # default: "SPARKS report - <results folder>"
+  max_cells:       20000   # cells drawn in the embedding (random, seeded)
+  max_genes:       60      # genes embedded for violin / dot plots
+  max_table_rows:  3000    # rows kept per table (files on disk are never truncated)
+  embed_images:    true
+  image_budget_mb: 25
+```
+
+Lower `max_cells` and `max_genes` to shrink the file; with the lazy layout the
+cost of opening a tab depends on what is on screen, not on how much the tab
+contains.
+
+## Checking a report in a browser
+
+`tests/browser/report-smoke.js` opens a report in headless Chromium, visits
+every tab, toggles the theme and fails on console errors or network requests
+(see `tests/browser/README.md`).

@@ -65,9 +65,11 @@ diagnostics, log, session info).
 The file needs no server, no network and no companion files: the page
 styles and script are embedded in the package code, plotly.js is inlined
 once from the installed \pkg{plotly} package, and the data are embedded as
-JSON. Only a small index is parsed when the page opens; each table, dataset
-and figure image sits in its own inert data block that is decoded the first
-time it is shown, and each tab is drawn lazily when opened.
+JSON. Only a small index is parsed when the page opens; each table, dataset,
+figure specification, figure image, the file list and the run information sit
+in their own inert data blocks that are decoded the first time they are shown.
+Each tab is built when opened and each plot is drawn only once it scrolls
+into view, so large reports open quickly.
 
 Figures are drawn from compact "panels" extracted from the saved Seurat
 objects ([sparks_panel()]): a down-sampled embedding, a handful of metadata
