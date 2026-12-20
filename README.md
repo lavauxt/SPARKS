@@ -128,7 +128,26 @@ report:
   embed_images:    true    # inline pipeline figures
   image_budget_mb: 25      # total size of inlined figures
   max_image_mb:    1.5     # largest single inlined figure
+  identity_presets: true   # built-in identity groups (Immune cells, ...) in the identity filter
+  identity_groups:         # your own groups: regex(es) matched against identity names
+    Myeloid: [macroph, monocyt, "^dc"]
 ```
+
+**Identity filter (optional, off by default).** The Clustering and Embedding tabs
+have a collapsed *Identity filter* panel. Switch it on to keep only some
+identities (any categorical column: SingleR labels, `cell_type`, clusters, ...);
+the cluster UMAP, PCA scatter, cluster-size bars, embedding, legends, centroid
+labels and selection breakdowns then use only the kept cells. Identities can be
+grouped: click **Immune cells** (or Endothelial, Fibroblasts / stromal,
+Epithelial, or your own `identity_groups`) to keep only that group, Shift-click
+to add or remove a group, tick or untick single identities, or save the ticked
+identities as a session group. The filter is per dataset and shared by both tabs;
+nothing is filtered until you switch it on. The **Markers & DE** tab has the same
+panel: the filter drops the groups it excludes from the group menu, the volcano,
+the results table and the per-group summary. DE tables are precomputed per
+group, so nothing is re-tested: a table whose groups are the filter column's
+identities is filtered by name; one whose groups are clusters keeps a cluster
+when at least half of its cells are kept.
 
 Notes:
 
@@ -442,6 +461,9 @@ Optional. Sizes the unified HTML report; every key has a default (see
     max_genes: 60                   # genes embedded for violin / dot plots
     max_table_rows: 3000            # rows kept per table in the report
     embed_images: true              # inline the pipeline's figures
+    identity_presets: true          # built-in identity groups for the report's identity filter
+    identity_groups:                # optional own groups (case-insensitive regexes)
+      Myeloid: [macroph, monocyt]
 ```
 
 ## Differential expression and pathway analysis

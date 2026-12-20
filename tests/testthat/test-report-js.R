@@ -26,7 +26,7 @@ test_that("the JS only references data fields the R side writes", {
   # top-level DATA.* members used by the client
   used <- unique(sub("^DATA\\.", "", regmatches(js, gregexpr("DATA\\.[a-z_]+", js))[[1L]]))
   written <- c("meta", "theme_map", "kind_labels", "summary", "settings", "qc", "notes",
-               "datasets", "tables", "figures", "images", "files", "run", "theme")
+               "datasets", "tables", "figures", "images", "files", "run", "theme", "identity_groups")
   expect_true(all(used %in% written), info = paste(setdiff(used, written), collapse = ", "))
 })
 

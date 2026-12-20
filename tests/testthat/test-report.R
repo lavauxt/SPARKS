@@ -46,7 +46,7 @@ test_that("the report data block is valid JSON with every section", {
   r <- build_demo_report()
   d <- report_data(r$path)
   expect_named(d, c("meta", "theme_map", "kind_labels", "summary", "datasets", "tables",
-                    "figures", "images", "files", "run"), ignore.order = TRUE)
+                    "figures", "images", "files", "run", "identity_groups"), ignore.order = TRUE)
   expect_true(d$meta$demo)
   expect_equal(d$summary$cells, 240)
   expect_equal(d$summary$samples, 4)
@@ -189,10 +189,44 @@ test_that("the report: section of config_used.yaml sets report options; bad valu
                    file.path(dir, "config_used.yaml"))
   opt <- .report_options(dir)
   expect_equal(opt, list(max_cells = 5000L, image_budget_mb = 10, embed_images = FALSE, title = "My run"))
+  yaml::write_yaml(list(report = list(identity_presets = FALSE,
+                                      identity_groups = list(Myeloid = c("macroph", "monocyt")))),
+                   file.path(dir, "config_used.yaml"))
+  opt <- .report_options(dir)
+  expect_false(opt$identity_presets)
+  expect_equal(unlist(opt$identity_groups$Myeloid), c("macroph", "monocyt"))
   yaml::write_yaml(list(report = NULL, other = 1), file.path(dir, "config_used.yaml"))
   expect_equal(.report_options(dir), list())
   writeLines("{ not: [yaml", file.path(dir, "config_used.yaml"))
   expect_equal(.report_options(dir), list())
+})
+
+test_that("identity groups: presets, user groups override, bad entries are dropped", {
+  g <- .identity_groups()
+  expect_true(all(c("Immune cells", "Endothelial", "Fibroblasts / stromal", "Epithelial") %in% names(g)))
+  expect_length(.identity_groups(presets = FALSE), 0L)
+  u <- .identity_groups(list("Immune cells" = "^only$", "Myeloid" = c("macroph", "monocyt"),
+                             "empty" = character(0), "na" = NA_character_))
+  expect_equal(as.character(u[["Immune cells"]]), "^only$")
+  expect_equal(as.character(u$Myeloid), c("macroph", "monocyt"))
+  expect_false(any(c("empty", "na") %in% names(u)))
+  # presets recognise typical SingleR / cell_type labels (JS regex semantics, case-insensitive)
+  hit <- function(group, x) any(vapply(g[[group]], function(p) grepl(p, x, ignore.case = TRUE, perl = TRUE), NA))
+  for (x in c("T_cells", "B-cells", "NK_cell", "Monocytes", "Macrophages", "DC", "CD8+ T cells", "Plasma cells"))
+    expect_true(hit("Immune cells", x), info = x)
+  for (x in c("Fibroblasts", "Epithelial_cells", "Hepatocytes", "Tissue_stem_cells", "Smooth_muscle"))
+    expect_false(hit("Immune cells", x), info = x)
+  expect_true(hit("Endothelial", "Endothelial_cells"))
+  expect_true(hit("Fibroblasts / stromal", "Fibroblasts"))
+})
+
+test_that("the identity groups reach the report, and the filter is off by default", {
+  r <- build_demo_report()
+  d <- report_data(r$path)
+  expect_true("Immune cells" %in% names(d$identity_groups))
+  js <- paste(.SPARKS_REPORT_JS, collapse = "\n")
+  expect_match(js, "active: false", fixed = TRUE)   # filter state starts inactive
+  expect_match(js, "function idGroupPass", fixed = TRUE)   # DE tables follow the filter
 })
 
 test_that("the pipeline-level report honours the configured options", {

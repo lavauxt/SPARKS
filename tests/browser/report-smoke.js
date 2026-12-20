@@ -68,10 +68,29 @@ const check = (ok, msg) => { console.log((ok ? 'ok   ' : 'FAIL ') + msg); if (!o
     }
     const cats = await colour.locator('option').evaluateAll(o => o.map(x => x.value));
     await colour.selectOption(cats[0]); await page.waitForTimeout(500);
-    const btn = page.locator('#panel-embedding .legend button').first();
+    const btn = page.locator('#panel-embedding .card .legend:not(.idgroups):not(.idchips) button').first();
     if (await btn.count()) {
       await btn.click(); await page.waitForTimeout(300);
       check((await btn.getAttribute('aria-pressed')) === 'false', 'legend click hides a group');
+    }
+
+    // identity filter: off by default, switching it on keeps a subset of the cells
+    const idf = page.locator('#panel-embedding details.idfilter');
+    check(await idf.count() === 1, 'identity filter is present');
+    if (await idf.count()) {
+      check(await idf.evaluate(e => !e.open) && /off/.test(await idf.locator('summary').innerText()), 'identity filter is off by default');
+      const plotted = () => page.evaluate(() => { const g = document.querySelector('#panel-embedding .js-plotly-plot'); return g && g.data[0].x ? g.data[0].x.length : -1; });
+      const all = await plotted();
+      await idf.locator('summary').click();
+      const chips = idf.locator('.idchips button');
+      if (await chips.count() > 1) {
+        await idf.locator('button:has-text("None")').first().click();
+        await chips.first().click(); await page.waitForTimeout(700);
+        const some = await plotted();
+        check(some > 0 && some < all, `identity filter keeps ${some} of ${all} cells`);
+        await idf.locator('input[type=checkbox]').uncheck(); await page.waitForTimeout(700);
+        check(await plotted() === all, 'identity filter off restores all cells');
+      }
     }
   }
 
@@ -85,9 +104,9 @@ const check = (ok, msg) => { console.log((ok ? 'ok   ' : 'FAIL ') + msg); if (!o
     await page.click('#tab-de'); await page.waitForTimeout(800);
     const input = page.locator('#panel-de input[aria-label="log2FC threshold"]');
     if (await input.count()) {
-      const before = await page.locator('#panel-de .note').first().innerText();
+      const before = await page.locator('#panel-de section.card .note').first().innerText();
       await input.fill('3'); await input.dispatchEvent('change'); await page.waitForTimeout(500);
-      const after = await page.locator('#panel-de .note').first().innerText();
+      const after = await page.locator('#panel-de section.card .note').first().innerText();
       check(before !== after, 'volcano thresholds update the summary');
     }
   }

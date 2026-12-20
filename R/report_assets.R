@@ -182,6 +182,11 @@ dialog.lightbox img { max-width: 96vw; max-height: 92vh; background: #fff; borde
                     border-radius: 50%; background: var(--accent-soft);
                     color: var(--accent); font-size: 10.5px; font-style: italic;
                     text-align: center; line-height: 15px; }
+.idfilter { border: 1px solid var(--ring); border-radius: var(--radius); padding: 6px 12px; margin-bottom: 12px; background: var(--surface); }
+.idfilter > summary { cursor: pointer; padding: 2px 0; }
+.idfilter[open] > summary { margin-bottom: 8px; }
+.idfilter .idgroups button[aria-pressed="false"] { opacity: 0.75; text-decoration: none; border: 1px solid var(--ring); border-radius: 12px; }
+.idfilter .idgroups button[aria-pressed="true"] { border: 1px solid var(--accent); border-radius: 12px; background: var(--accent-soft); }
 )---"
 
 .SPARKS_REPORT_JS <- r"---(
@@ -796,6 +801,155 @@ dialog.lightbox img { max-width: 96vw; max-height: 92vh; background: #fff; borde
     });
   }
 
+
+  // ------------------------------------------------------------ identity filter
+  // Optional, OFF by default. Restricts the Clustering and Embedding views to
+  // cells whose identity (any categorical column: SingleR labels, cell_type, ...)
+  // is ticked. Identities can be grouped (Immune cells, ...) from the presets and
+  // `report: identity_groups` in the config. State is per dataset and shared
+  // between the two tabs. `off` holds the UNticked identities, so switching the
+  // filter on starts from "everything ticked" and never blanks the plot.
+  var IDF = {}, idWidgets = [];
+  function idState(d) {
+    return IDF[d.id] || (IDF[d.id] = { active: false, col: null, off: {}, custom: [], ver: 0, mask: null, maskVer: -1, nKept: null });
+  }
+  // Uint8Array of kept cells, or null when the filter is inactive (= every cell).
+  function idKeep(d) {
+    var s = idState(d), m = s.active && s.col ? d.meta[s.col] : null;
+    if (!m || m.type !== 'cat') return null;
+    if (s.maskVer === s.ver) return s.mask;
+    var n = d.cells.length, mask = new Uint8Array(n), kept = 0;
+    var ok = m.levels.map(function (lv) { return !s.off[lv]; });
+    for (var i = 0; i < n; i++) { var k = m.codes[i]; if (k !== null && k !== undefined && ok[k]) { mask[i] = 1; kept++; } }
+    s.mask = mask; s.maskVer = s.ver; s.nKept = kept;
+    return mask;
+  }
+  onDataset(function () { idWidgets = idWidgets.filter(function (w) { return document.body.contains(w.el); }); idWidgets.forEach(function (w) { w.render(); }); });
+  function idCount(d) { var k = idKeep(d); return k ? idState(d).nKept : d.cells.length; }
+  function idVer(d) { return idState(d).ver; }
+  // Levels matching a group's patterns (case-insensitive regex; a pattern that
+  // is not a valid regex falls back to an exact, case-insensitive name match).
+  function idGroupLevels(levels, pats) {
+    var res = (Array.isArray(pats) ? pats : [pats]).map(function (p) {
+      try { return new RegExp(String(p), 'i'); } catch (e) { var q = String(p).toLowerCase(); return { test: function (x) { return String(x).toLowerCase() === q; } }; }
+    });
+    return levels.filter(function (lv) { return res.some(function (r) { return r.test(lv); }); });
+  }
+  function idGroups(d, col) {
+    var m = d.meta[col], out = [];
+    if (!m) return out;
+    var defs = DATA.identity_groups || {}, s = idState(d);
+    Object.keys(defs).forEach(function (name) {
+      var lv = idGroupLevels(m.levels, defs[name]);
+      if (lv.length) out.push({ name: name, levels: lv });
+    });
+    s.custom.forEach(function (g) {
+      var lv = g.levels.filter(function (x) { return m.levels.indexOf(x) >= 0; });
+      if (lv.length) out.push({ name: g.name, levels: lv, custom: true });
+    });
+    return out;
+  }
+  function idChanged(d) {
+    idState(d).ver++;
+    idWidgets = idWidgets.filter(function (w) { return document.body.contains(w.el); });
+    idWidgets.forEach(function (w) { w.render(); if (w.getD() === d) w.change(); });
+  }
+  // Group values of a differential-expression table -> predicate "is this group
+  // kept by the identity filter?". The values are matched to a categorical
+  // column of the dataset (the table's grouping, the filter column, any other);
+  // a group is kept when its identity is ticked (filter column) or when at
+  // least half of its cells are kept. null = filter off; {pass: null} = the
+  // groups match no metadata column, so the table cannot be filtered.
+  function idGroupPass(d, vals, grouping) {
+    var keep = d ? idKeep(d) : null;
+    if (!keep) return null;
+    var s = idState(d), cats = catCols(d);
+    var cand = [grouping, s.col].concat(cats).filter(function (c, i, a) { return c && cats.indexOf(c) >= 0 && a.indexOf(c) === i; });
+    for (var q = 0; q < cand.length; q++) {
+      var col = cand[q], m = d.meta[col];
+      if (!vals.every(function (v) { return m.levels.indexOf(v) >= 0; })) continue;
+      if (col === s.col) return { pass: function (v) { return !s.off[v]; }, col: col };
+      var tot = m.levels.map(function () { return 0; }), kept = tot.slice();
+      for (var i = 0; i < d.cells.length; i++) { var k = m.codes[i]; if (k === null || k === undefined) continue; tot[k]++; if (keep[i]) kept[k]++; }
+      return { pass: function (v) { var k = m.levels.indexOf(v); return tot[k] > 0 && kept[k] / tot[k] >= 0.5; }, col: col };
+    }
+    return { pass: null, col: null };
+  }
+  // The dataset a table was computed on (same comparison), else the current one.
+  function idDatasetOf(T) {
+    var c = DATA.datasets.filter(function (d) { return d.comparison && d.comparison === T.comparison; });
+    c = c.filter(function (d) { return d.kind === 'merged'; }).concat(c)[0];
+    return c ? dsAt(DATA.datasets.indexOf(c)) : (DATA.datasets.length ? ds() : null);
+  }
+  // The widget: one per tab, all bound to the dataset current when rendered.
+  function identityFilter(change, getD) {
+    getD = getD || ds;
+    var body = h('div', { class: 'stack' }), summary = h('span', { class: 'muted small' });
+    var el = h('details', { class: 'idfilter' }, h('summary', null, h('strong', { text: 'Identity filter' }), ' ', summary), body);
+    function render() {
+      var d = getD(), s = idState(d), cats = catCols(d);
+      clear(body);
+      if (!cats.length) { summary.textContent = '(no categorical columns)'; return; }
+      if (!s.col || cats.indexOf(s.col) < 0) {
+        s.col = ['singleR_labels_main', 'SingleR_main', 'cell_type', 'celltype'].filter(function (c) { return cats.indexOf(c) >= 0; })[0] || preferredGroup(d, cats);
+      }
+      var m = d.meta[s.col], counts = {}, total = d.cells.length;
+      m.levels.forEach(function (lv) { counts[lv] = 0; });
+      for (var i = 0; i < total; i++) { var k = m.codes[i]; if (k !== null && k !== undefined) counts[m.levels[k]]++; }
+      var shown = m.levels.filter(function (lv) { return counts[lv] > 0; });
+      var nOn = shown.filter(function (lv) { return !s.off[lv]; }).length;
+      summary.textContent = s.active ? '(on: ' + nOn + ' of ' + shown.length + ' ' + s.col + ' identities, ' + fmtInt(idCount(d)) + ' cells)' : '(off \u2014 all cells shown)';
+      var act = h('input', { type: 'checkbox', 'aria-label': 'Filter by identity' });
+      act.checked = s.active;
+      act.addEventListener('change', function () { s.active = act.checked; idChanged(d); });
+      var colSel = h('select', { 'aria-label': 'Identity column' }, options(cats)); colSel.value = s.col;
+      colSel.addEventListener('change', function () { s.col = colSel.value; s.off = {}; idChanged(d); });
+      var setAll = function (on) { s.off = {}; if (!on) shown.forEach(function (lv) { s.off[lv] = true; }); s.active = true; idChanged(d); };
+      body.appendChild(h('div', { class: 'toolbar' },
+        h('label', { class: 'field inline' }, act, ' Filter by identity'),
+        h('label', { class: 'field' }, 'Identity column', colSel),
+        h('button', { class: 'btn', type: 'button', text: 'All', onclick: function () { setAll(true); } }),
+        h('button', { class: 'btn', type: 'button', text: 'None', onclick: function () { setAll(false); } })));
+      var groups = idGroups(d, s.col);
+      if (groups.length) {
+        var gh = h('div', { class: 'legend idgroups', role: 'group', 'aria-label': 'Identity groups' });
+        groups.forEach(function (g) {
+          var n = g.levels.reduce(function (a, lv) { return a + counts[lv]; }, 0);
+          var on = s.active && shown.every(function (lv) { return (g.levels.indexOf(lv) >= 0) === !s.off[lv]; });
+          gh.appendChild(h('button', { type: 'button', 'aria-pressed': on ? 'true' : 'false', 'data-group': g.name,
+            title: g.levels.join(', ') + '\nClick: keep only this group. Shift-click: add or remove it.',
+            onclick: function (ev) {
+              if (ev.shiftKey && s.active) {
+                var allOn = g.levels.every(function (lv) { return !s.off[lv]; });
+                g.levels.forEach(function (lv) { if (allOn) s.off[lv] = true; else delete s.off[lv]; });
+              } else {
+                s.off = {}; shown.forEach(function (lv) { if (g.levels.indexOf(lv) < 0) s.off[lv] = true; });
+              }
+              s.active = true; idChanged(d);
+            } }, g.name, h('span', { class: 'muted small', text: ' ' + fmtInt(n) + ' \u00b7 ' + g.levels.length + (g.levels.length === 1 ? ' identity' : ' identities') })));
+        });
+        body.appendChild(gh);
+        body.appendChild(h('p', { class: 'note', text: 'Click a group to keep only its identities; Shift-click adds or removes it. Groups come from the SPARKS presets and report: identity_groups in the config.' }));
+      }
+      var chips = h('div', { class: 'legend idchips' });
+      body.appendChild(chips);
+      legendButtons(chips, shown, s.off, function () { s.active = true; idChanged(d); }, { all: m.levels, counts: counts });
+      var nameIn = h('input', { type: 'text', placeholder: 'Group name', 'aria-label': 'New group name' });
+      body.appendChild(h('div', { class: 'toolbar' }, nameIn,
+        h('button', { class: 'btn', type: 'button', text: 'Save ticked identities as a group', onclick: function () {
+          var nm = nameIn.value.replace(/^\s+|\s+$/g, '');
+          if (!nm) { nameIn.focus(); return; }
+          s.custom = s.custom.filter(function (g) { return g.name !== nm; });
+          s.custom.push({ name: nm, levels: shown.filter(function (lv) { return !s.off[lv]; }) });
+          idChanged(d);
+        } }), h('span', { class: 'muted small', text: 'Session only; lasting groups belong in report: identity_groups.' })));
+    }
+    idWidgets.push({ el: el, render: render, change: change, getD: getD });
+    render();
+    el._render = render;
+    return el;
+  }
+
   // PCA space (PC1 x PC2) coloured by a categorical column. PC coordinates are
   // down-sampled with the panel cells, like the embedding.
   function pcaScatter(div, d, o) {
@@ -804,8 +958,9 @@ dialog.lightbox img { max-width: 96vw; max-height: 92vh; background: #fff; borde
     plot(div, function (t) {
       var levels = m ? m.levels : ['All cells'], cols = catColors(levels.length, t);
       var pcs = d.pcs || { pc1: [], pc2: [] };
-      var tr = levels.map(function () { return { x: [], y: [], c: [] }; });
+      var tr = levels.map(function () { return { x: [], y: [], c: [] }; }), keep = idKeep(d);
       for (var i = 0; i < pcs.pc1.length; i++) {
+        if (keep && !keep[i]) continue;
         if (!isFinite(pcs.pc1[i]) || !isFinite(pcs.pc2[i])) continue;
         var k = m ? m.codes[i] : 0;
         if (k === null || k === undefined) continue;
@@ -835,23 +990,30 @@ dialog.lightbox img { max-width: 96vw; max-height: 92vh; background: #fff; borde
   function clusterUmap(div, legendHost, selHost, d, clusterCol) {
     var m = d.meta[clusterCol];
     if (!m || m.type !== 'cat') { showNote(div, 'Column "' + clusterCol + '" is not categorical.'); return; }
-    var hidden = {};
+    var hidden = {}, cnt = 0;
     function renderSel(cnt) {
       if (!selHost) return;
       clear(selHost);
       if (!cnt) {
         selHost.appendChild(h('p', { class: 'note', text: 'Lasso-select cells here for a quick count; use the Embedding tab for the full selection breakdown.' }));
       } else {
-        selHost.appendChild(h('p', null, h('strong', { text: fmtInt(cnt) }), ' cells selected (' + (100 * cnt / d.cells.length).toFixed(1) + '%)'));
+        var nk = idCount(d);
+        selHost.appendChild(h('p', null, h('strong', { text: fmtInt(cnt) }), ' cells selected (' + (100 * cnt / nk).toFixed(1) + '%' + (nk < d.cells.length ? ' of the ' + fmtInt(nk) + ' kept by the identity filter' : '') + ')'));
       }
     }
     function draw() {
-      var lv = m.levels, codes = m.codes, n = d.cells.length;
-      legendButtons(legendHost, lv, hidden, draw);
+      var lv = m.levels, codes = m.codes, n = d.cells.length, keep = idKeep(d);
+      var present = lv;
+      if (keep) {
+        var seen = lv.map(function () { return false; });
+        for (var j = 0; j < n; j++) { var kj = codes[j]; if (keep[j] && kj !== null && kj !== undefined) seen[kj] = true; }
+        present = lv.filter(function (x, k) { return seen[k]; });
+      }
+      legendButtons(legendHost, present, hidden, draw, { all: lv });
       plot(div, function (t) {
         var cols = catColors(lv.length, t);
         var type = scType(n);
-        var ord = range(n);
+        var ord = range(n).filter(function (i) { return !keep || keep[i]; });
         var marker = {
           size: 4, opacity: ord.map(function (i) { return hidden[lv[codes[i]]] ? 0.04 : 0.8; }),
           color: ord.map(function (i) { return cols[codes[i]]; })
@@ -859,14 +1021,14 @@ dialog.lightbox img { max-width: 96vw; max-height: 92vh; background: #fff; borde
         var text = ord.map(function (i) { return d.cells[i] + '<br>' + clusterCol + ': ' + lv[codes[i]]; });
         // Direct labels at cluster medians (identity never rests on colour alone).
         var xs = lv.map(function () { return []; }), ys = lv.map(function () { return []; });
-        for (var i = 0; i < n; i++) { xs[codes[i]].push(d.x[i]); ys[codes[i]].push(d.y[i]); }
+        for (var q = 0; q < ord.length; q++) { var ci = codes[ord[q]]; if (ci === null || ci === undefined) continue; xs[ci].push(d.x[ord[q]]); ys[ci].push(d.y[ord[q]]); }
         var anns = [];
         lv.forEach(function (name, k) {
           if (hidden[name] || !xs[k].length) return;
           anns.push(centroidLabel(median(xs[k]), median(ys[k]), name, t));
         });
         var L = embedLayout(t, d, { annotations: anns });
-        L.uirevision = d.id + '|clusterview';
+        L.uirevision = d.id + '|clusterview|' + idVer(d);
         return { data: [{ type: type, mode: 'markers', x: ord.map(function (i) { return d.x[i]; }),
           y: ord.map(function (i) { return d.y[i]; }), customdata: ord, text: text, hoverinfo: 'text',
           marker: marker, selected: { marker: { opacity: 1 } }, unselected: { marker: { opacity: 0.12 } } }],
@@ -878,28 +1040,29 @@ dialog.lightbox img { max-width: 96vw; max-height: 92vh; background: #fff; borde
     // Embedding tab).
     draw();
     if (!div._bound && div.on) {
-      var cnt = 0;
       div.on('plotly_selected', function (ev) { cnt = ev && ev.points ? ev.points.length : 0; renderSel(cnt); });
       div.on('plotly_deselect', function () { cnt = 0; renderSel(0); });
       div._bound = true;
       renderSel(0);
     }
+    // Handle for the identity filter: redraw over the kept cells, drop the old selection.
+    return function () { cnt = 0; renderSel(0); draw(); };
   }
 
   // Horizontal bars of cells per group (exact counts from the run's facts when
   // available, panel counts otherwise).
   function groupSizeBars(div, d, col) {
-    var facts = (d.facts && d.facts.counts && d.facts.counts[col]) || null;
+    var facts = (d.facts && d.facts.counts && d.facts.counts[col]) || null, keep = idKeep(d);
     var labels, values, exact;
-    if (facts) { labels = facts.levels.slice(); values = facts.counts.slice(); exact = true; }
+    if (facts && !keep) { labels = facts.levels.slice(); values = facts.counts.slice(); exact = true; }
     else {
       var m = d.meta[col];
       if (!m || m.type !== 'cat') { showNote(div, 'No "' + col + '" column.'); return; }
       labels = m.levels; values = m.levels.map(function () { return 0; });
-      for (var i = 0; i < d.cells.length; i++) { var k = m.codes[i]; if (k !== null && k !== undefined) values[k]++; }
+      for (var i = 0; i < d.cells.length; i++) { var k = m.codes[i]; if (keep && !keep[i]) continue; if (k !== null && k !== undefined) values[k]++; }
       exact = false;
     }
-    var order = values.map(function (v, i) { return i; })
+    var order = values.map(function (v, i) { return i; }).filter(function (i) { return !keep || values[i] > 0; })
       .sort(function (a, b) { return values[b] - values[a]; }).slice(0, 40).reverse();
     plot(div, function (t) {
       var cols = catColors(labels.length, t);
@@ -1018,13 +1181,18 @@ dialog.lightbox img { max-width: 96vw; max-height: 92vh; background: #fff; borde
     });
   }
   // Toggle buttons for the levels of a categorical column; hidden = {level: true}.
-  function legendButtons(host, levels, hidden, redraw) {
+  // opt.all: the full level list when `levels` is a subset, so colours stay
+  // those of the unfiltered plot; opt.counts: {level: n} appended to the label.
+  function legendButtons(host, levels, hidden, redraw, opt) {
+    opt = opt || {};
     clear(host);
-    var cols = catColors(levels.length, resolved());
+    var all = opt.all || levels, cols = catColors(all.length, resolved());
     levels.forEach(function (name, k) {
+      var ci = opt.all ? all.indexOf(name) : k;
       host.appendChild(h('button', { type: 'button', 'aria-pressed': hidden[name] ? 'false' : 'true', title: 'Toggle ' + name,
         onclick: function () { hidden[name] = !hidden[name]; redraw(); } },
-        h('span', { class: 'swatch', style: { background: cols[k] } }), name));
+        h('span', { class: 'swatch', style: { background: cols[ci] } }), name,
+        opt.counts && opt.counts[name] !== undefined ? h('span', { class: 'muted small', text: ' ' + fmtInt(opt.counts[name]) }) : null));
     });
   }
   var LABEL_BG = { light: 'rgba(252,252,251,0.7)', dark: 'rgba(26,26,25,0.7)' };
@@ -1477,6 +1645,13 @@ dialog.lightbox img { max-width: 96vw; max-height: 92vh; background: #fff; borde
         elbowPlot(elbowBox, d.pca, { used_from: d.pca.used_from, used_to: d.pca.used_to, used_var_pct: d.pca.used_var_pct });
       }
       // Row 2: cluster UMAP + PCA scatter, both coloured by the cluster column.
+      var refresh = function () {
+        if (d.pcs && d.pcs.pc1 && d.pcs.pc1.length) pcaScatter(pcaBox, d, { color: pcaSel.value });
+        if (redrawUmap) redrawUmap();
+        drawSizes();
+      };
+      var redrawUmap = null;
+      host.appendChild(identityFilter(function () { if (host.contains(umapBox)) refresh(); }));
       var colSel = h('select', { 'aria-label': 'Colour clusters by' }, options(cats));
       colSel.value = clusterCol;
       colSel.addEventListener('change', function () { lastClusterCol = colSel.value; draw(); });
@@ -1496,12 +1671,16 @@ dialog.lightbox img { max-width: 96vw; max-height: 92vh; background: #fff; borde
             pcaBox))));
       if (d.pcs && d.pcs.pc1 && d.pcs.pc1.length) pcaScatter(pcaBox, d, { color: pcaSel.value });
       else showNote(pcaBox, 'PC coordinates are not embedded for this dataset.');
-      clusterUmap(umapBox, legend, selRead, d, clusterCol);
+      redrawUmap = clusterUmap(umapBox, legend, selRead, d, clusterCol);
       // Row 3: cluster sizes (exact counts when the run saved them).
       var sizeBox = plotBox('short'), sizeNote = h('p', { class: 'note' });
-      var res = groupSizeBars(sizeBox, d, clusterCol);
-      if (res && res.exact) sizeNote.textContent = 'Exact cell counts over all ' + fmtInt(d.facts ? d.facts.cells : d.cells.length) + ' cells.';
-      else sizeNote.textContent = 'Counts over the ' + fmtInt(d.cells.length) + ' cells embedded in this report.';
+      function drawSizes() {
+        var res = groupSizeBars(sizeBox, d, clusterCol);
+        if (res && res.exact) sizeNote.textContent = 'Exact cell counts over all ' + fmtInt(d.facts ? d.facts.cells : d.cells.length) + ' cells.';
+        else if (idCount(d) < d.cells.length) sizeNote.textContent = 'Counts over the ' + fmtInt(idCount(d)) + ' cells kept by the identity filter (of ' + fmtInt(d.cells.length) + ' embedded in this report).';
+        else sizeNote.textContent = 'Counts over the ' + fmtInt(d.cells.length) + ' cells embedded in this report.';
+      }
+      drawSizes();
       host.appendChild(h('div', { class: 'mt' }, card('Cells per ' + clusterCol, null,
         h('div', null, sizeBox, sizeNote))));
     };
@@ -1532,6 +1711,16 @@ dialog.lightbox img { max-width: 96vw; max-height: 92vh; background: #fff; borde
       colorSel.value = preferredGroup(d, cats) || (nums[0] || genes[0]);
       hidden = {}; sel = []; selSet = null; cache = {};
     }
+    // Label positions (per-level medians) over all cells or over the kept ones.
+    function centersOf(d, key, keep) {
+      var levels = d.meta[key].levels, centers = {};
+      if (levels.length > 1 && levels.length <= 40) {
+        var xs = levels.map(function () { return []; }), ys = levels.map(function () { return []; }), codes = d.meta[key].codes;
+        for (var i = 0; i < d.cells.length; i++) { if (keep && !keep[i]) continue; var c = codes[i]; if (c === null || c === undefined) continue; xs[c].push(d.x[i]); ys[c].push(d.y[i]); }
+        levels.forEach(function (lv, k) { if (xs[k].length) centers[lv] = [median(xs[k]), median(ys[k])]; });
+      }
+      return centers;
+    }
     // Per (dataset, colour key): draw order, labels and label positions. Computed once.
     function prep(d, key) {
       var ck = d.id + '|' + key;
@@ -1542,12 +1731,7 @@ dialog.lightbox img { max-width: 96vw; max-height: 92vh; background: #fff; borde
       if (!isCat) ord.sort(function (a, b) { var x = vals[a], y = vals[b]; x = isFinite(x) ? x : -Infinity; y = isFinite(y) ? y : -Infinity; return x - y; });
       var pos = new Int32Array(n); ord.forEach(function (c, p) { pos[c] = p; });
       var labels = isCat ? labelsOf(d, key) : null, levels = isCat ? d.meta[key].levels : [];
-      var centers = {};
-      if (isCat && levels.length > 1 && levels.length <= 40) {
-        var xs = levels.map(function () { return []; }), ys = levels.map(function () { return []; }), codes = d.meta[key].codes;
-        for (var i = 0; i < n; i++) { xs[codes[i]].push(d.x[i]); ys[codes[i]].push(d.y[i]); }
-        levels.forEach(function (lv, k) { if (xs[k].length) centers[lv] = [median(xs[k]), median(ys[k])]; });
-      }
+      var centers = isCat ? centersOf(d, key, null) : {};
       var text = ord.map(function (i) { return d.cells[i] + '<br>' + (isCat ? labels[i] : key + ': ' + fmt(vals[i])); });
       cache[ck] = { isCat: isCat, vals: vals, ord: ord, pos: pos, labels: labels, levels: levels, centers: centers, text: text,
         x: ord.map(function (i) { return d.x[i]; }), y: ord.map(function (i) { return d.y[i]; }) };
@@ -1556,33 +1740,48 @@ dialog.lightbox img { max-width: 96vw; max-height: 92vh; background: #fff; borde
     function draw() {
       var d = ds(), key = colorSel.value;
       if (!key) { showNote(plotDiv, 'No metadata or genes to colour by.'); return; }
-      var P = prep(d, key), n = d.cells.length;
-      renderLegend(P.levels);
+      var P = prep(d, key), n = d.cells.length, keep = idKeep(d);
+      // View = the cached draw order, restricted to the cells kept by the identity filter.
+      var V = { ord: P.ord, pos: P.pos, x: P.x, y: P.y, text: P.text, centers: P.centers, levels: P.levels };
+      if (keep) {
+        V = { ord: [], pos: new Int32Array(n).fill(-1), x: [], y: [], text: [], centers: P.isCat ? centersOf(d, key, keep) : {}, levels: P.levels };
+        for (var p = 0; p < P.ord.length; p++) {
+          var ci = P.ord[p];
+          if (!keep[ci]) continue;
+          V.pos[ci] = V.ord.length; V.ord.push(ci); V.x.push(P.x[p]); V.y.push(P.y[p]); V.text.push(P.text[p]);
+        }
+        if (P.isCat) {
+          var codes0 = d.meta[key].codes, seen = P.levels.map(function () { return false; });
+          V.ord.forEach(function (i) { var k = codes0[i]; if (k !== null && k !== undefined) seen[k] = true; });
+          V.levels = P.levels.filter(function (lv, k) { return seen[k]; });
+        }
+      }
+      renderLegend(V.levels, P.levels);
       plot(plotDiv, function (t) {
         var cols = P.isCat ? catColors(P.levels.length, t) : null;
         var marker = { size: +size.value };
         if (P.isCat) {
           var codes = d.meta[key].codes;
-          marker.color = P.ord.map(function (i) { return cols[codes[i]]; });
-          marker.opacity = P.ord.map(function (i) { return hidden[P.labels[i]] ? 0.04 : +opac.value; });
+          marker.color = V.ord.map(function (i) { return cols[codes[i]]; });
+          marker.opacity = V.ord.map(function (i) { return hidden[P.labels[i]] ? 0.04 : +opac.value; });
         } else {
-          marker.color = P.ord.map(function (i) { var v = P.vals[i]; return isFinite(v) ? v : null; }); marker.opacity = +opac.value;
+          marker.color = V.ord.map(function (i) { var v = P.vals[i]; return isFinite(v) ? v : null; }); marker.opacity = +opac.value;
           marker.colorscale = SEQ_SCALE;
           marker.colorbar = { title: { text: key }, thickness: 10, len: 0.6 };
         }
         var trace = {
-          type: scType(n), mode: 'markers', x: P.x, y: P.y,
-          customdata: P.ord, marker: marker, hoverinfo: 'text', text: P.text,
+          type: scType(V.ord.length), mode: 'markers', x: V.x, y: V.y,
+          customdata: V.ord, marker: marker, hoverinfo: 'text', text: V.text,
           selected: { marker: { opacity: 1 } }, unselected: { marker: { opacity: 0.12 } }
         };
-        if (selSet) trace.selectedpoints = sel.map(function (i) { return P.pos[i]; });
+        if (selSet) trace.selectedpoints = sel.map(function (i) { return V.pos[i]; });
         var anns = [];
-        Object.keys(P.centers).forEach(function (lv) {
+        Object.keys(V.centers).forEach(function (lv) {
           if (hidden[lv]) return;
-          anns.push(centroidLabel(P.centers[lv][0], P.centers[lv][1], lv, t));
+          anns.push(centroidLabel(V.centers[lv][0], V.centers[lv][1], lv, t));
         });
         var L = embedLayout(t, d, { annotations: anns });
-        L.uirevision = d.id;
+        L.uirevision = d.id + '|' + idVer(d);
         return { data: [trace], layout: L };
       });
       if (!plotDiv._bound) {
@@ -1596,30 +1795,30 @@ dialog.lightbox img { max-width: 96vw; max-height: 92vh; background: #fff; borde
       renderSel();
     }
     var drawSoon = rafThrottle(draw);
-    var lastLevels = [];
-    function renderLegend(levels) {
-      lastLevels = levels;
-      legendButtons(legend, levels, hidden, draw);
+    var lastLevels = [], lastAll = null;
+    function renderLegend(levels, all) {
+      lastLevels = levels; lastAll = all;
+      legendButtons(legend, levels, hidden, draw, { all: all });
     }
     var groupSel = h('select', { 'aria-label': 'Break selection down by' });
     var groupChoice = null;
     groupSel.addEventListener('change', function () { groupChoice = groupSel.value; renderSel(); });
     function renderSel() {
-      var d = ds(), n = d.cells.length;
+      var d = ds(), n = d.cells.length, keep = idKeep(d), nk = idCount(d);
       clear(selBody);
       if (!sel.length) {
         selBody.appendChild(h('p', { class: 'note', text: 'Use the lasso or box tool in the plot toolbar to select cells. Double-click the plot to clear. Click a legend entry to hide a category.' }));
         return;
       }
       var isSel = new Uint8Array(n); sel.forEach(function (i) { isSel[i] = 1; });
-      selBody.appendChild(h('p', null, h('strong', { text: fmtInt(sel.length) }), ' cells selected (' + (100 * sel.length / n).toFixed(1) + '% of ' + fmtInt(n) + ')'));
+      selBody.appendChild(h('p', null, h('strong', { text: fmtInt(sel.length) }), ' cells selected (' + (100 * sel.length / nk).toFixed(1) + '% of ' + fmtInt(nk) + (nk < n ? ' kept by the identity filter' : '') + ')'));
       var cats = catCols(d);
       if (cats.length) {
         fillSelect(groupSel, cats);
         groupSel.value = groupChoice && cats.indexOf(groupChoice) >= 0 ? groupChoice : preferredGroup(d, cats);
         selBody.appendChild(h('label', { class: 'field' }, 'Break down by', groupSel));
         var m = d.meta[groupSel.value], cnt = m.levels.map(function () { return 0; }), tot = cnt.slice();
-        for (var i = 0; i < n; i++) { tot[m.codes[i]]++; if (isSel[i]) cnt[m.codes[i]]++; }
+        for (var i = 0; i < n; i++) { if (keep && !keep[i]) continue; var ck = m.codes[i]; if (ck === null || ck === undefined) continue; tot[ck]++; if (isSel[i]) cnt[ck]++; }
         var cols = catColors(m.levels.length, resolved()), bars = h('div', { class: 'bars' });
         m.levels.forEach(function (lv, k) {
           if (!cnt[k]) return;
@@ -1632,11 +1831,11 @@ dialog.lightbox img { max-width: 96vw; max-height: 92vh; background: #fff; borde
       // Quick look: panel genes, selection vs rest.
       var gl = geneNames(d), rows = gl.map(function (g) {
         var v = geneVec(d, g), a = 0, b = 0;
-        for (var i = 0; i < n; i++) { if (isSel[i]) a += v[i]; else b += v[i]; }
-        var ma = a / sel.length, mb = n > sel.length ? b / (n - sel.length) : 0;
+        for (var i = 0; i < n; i++) { if (isSel[i]) a += v[i]; else if (!keep || keep[i]) b += v[i]; }
+        var ma = a / sel.length, mb = nk > sel.length ? b / (nk - sel.length) : 0;
         return { g: g, a: ma, b: mb, d: ma - mb };
       }).sort(function (p, q) { return q.d - p.d; });
-      if (rows.length && n > sel.length) {
+      if (rows.length && nk > sel.length) {
         var tb = h('table', { class: 'tbl' }, h('thead', null, h('tr', null, ['Gene', 'Selected', 'Rest', 'Δ'].map(function (x) { return h('th', { text: x }); }))),
           h('tbody', null, rows.slice(0, 8).map(function (r) { return h('tr', null, h('td', { text: r.g }), h('td', { class: 'num', text: fmt(r.a) }), h('td', { class: 'num', text: fmt(r.b) }), h('td', { class: 'num', text: fmt(r.d) })); })));
         selBody.appendChild(h('div', null, h('h3', { text: 'Higher in selection' }), h('div', { class: 'tbl-wrap', style: { maxHeight: '240px' } }, tb),
@@ -1659,11 +1858,12 @@ dialog.lightbox img { max-width: 96vw; max-height: 92vh; background: #fff; borde
       selBody.appendChild(h('p', { class: 'note', text: 'Import the CSV in the explorer app (Selection → Import barcodes) to run DE, re-cluster or score a signature on exactly these cells.' }));
     }
     colorSel.addEventListener('change', function () { hidden = {}; draw(); });
-    themeListeners.push(function () { if (document.body.contains(plotDiv)) { renderSel(); renderLegend(lastLevels); } });
+    themeListeners.push(function () { if (document.body.contains(plotDiv)) { renderSel(); renderLegend(lastLevels, lastAll); } });
     size.addEventListener('input', drawSoon); opac.addEventListener('input', drawSoon);
     onDataset(function () { fillColor(); draw(); });
     root.appendChild(h('div', { class: 'toolbar' }, dsSel, h('label', { class: 'field' }, 'Colour by', colorSel),
       h('label', { class: 'field' }, 'Point size', size), h('label', { class: 'field' }, 'Opacity', opac)));
+    root.appendChild(identityFilter(function () { sel = []; selSet = null; draw(); }));
     root.appendChild(h('div', { class: 'grid g-main' }, card('Embedding', 'lasso-select cells to inspect them', h('div', null, plotDiv, legend)), h('section', { class: 'card' }, h('header', null, h('h3', { text: 'Selection' })), selBody)));
     fillColor(); draw();
   });
@@ -1782,34 +1982,59 @@ dialog.lightbox img { max-width: 96vw; max-height: 92vh; background: #fff; borde
     var pIn = h('input', { type: 'number', value: 0.05, step: 0.01, min: 0, max: 1, style: { minWidth: '80px', width: '90px' }, 'aria-label': 'Adjusted p threshold' });
     var topIn = h('input', { type: 'number', value: window.innerWidth < 600 ? 4 : 8, step: 1, min: 0, max: 30, style: { minWidth: '70px', width: '80px' }, 'aria-label': 'Labels' });
     var vBox = plotBox('tall'), tblHost = h('div'), sumHost = h('div'), info = h('div', { class: 'note' });
-    var cur = null, view = null;
+    var cur = null, view = null, curKey = null, sumView = null;
     var draw = function () {
       var T = tdata(sets[+setSel.value]), lc = pickCol(T, ['avg_log2FC', 'logFC', 'avg_logFC', 'log2FoldChange']), pc = pickCol(T, ['p_val_adj', 'padj', 'FDR', 'adj.P.Val', 'p_val', 'PValue']);
       var gc = pickCol(T, ['gene', 'Gene']), cc = pickCol(T, ['cluster', 'group', 'Group', 'contrast']);
-      if (cur !== T) {
-        cur = T; clear(clusterSel);
-        if (cc) uniq(T.data[cc].map(String)).sort(function (a, b) { return a.localeCompare(b, undefined, { numeric: true }); }).forEach(function (g) { clusterSel.appendChild(h('option', { value: g, text: g })); });
+      // Identity filter: only the groups (clusters / cell types) it keeps stay selectable.
+      var fd = idDatasetOf(T), allG = cc ? uniq(T.data[cc].map(String)) : [];
+      var gp = cc ? idGroupPass(fd, allG, T.grouping) : null;
+      var passG = gp && gp.pass ? gp.pass : function () { return true; };
+      var fkey = fd ? fd.id + '|' + idVer(fd) + '|' + (idKeep(fd) ? 1 : 0) : '';
+      if (cur !== T || fkey !== curKey) {
+        var prev = clusterSel.value, sameT = cur === T;
+        cur = T; curKey = fkey; clear(clusterSel);
+        var gl = allG.filter(passG).sort(function (a, b) { return a.localeCompare(b, undefined, { numeric: true }); });
+        gl.forEach(function (g) { clusterSel.appendChild(h('option', { value: g, text: g })); });
+        if (sameT && gl.indexOf(prev) >= 0) clusterSel.value = prev;
         clusterSel.disabled = !cc;
-        clear(tblHost); view = null;
-        clear(sumHost);
+        if (!view || !sameT) { clear(tblHost); view = null; }
+        clear(sumHost); sumView = null;
         var S = summaryFor(T);
-        if (S) tableView(sumHost, S, { filename: S.id + '_summary', pageSize: 15, note: 'Counts use the adjusted p-value column of the full table on disk with a 0.05 cutoff; no test is re-run.' });
-        else sumHost.appendChild(emptyNote('No summary for this table.'));
+        if (S) {
+          sumView = tableView(sumHost, S, { filename: S.id + '_summary', pageSize: 15, note: 'Counts use the adjusted p-value column of the full table on disk with a 0.05 cutoff; no test is re-run.' });
+          var sc = pickCol(S, ['cluster', 'group', 'Group', 'contrast']);
+          if (sc && gp && gp.pass) sumView.setPredicate(function (i) { return passG(String(S.data[sc][i])); });
+        } else sumHost.appendChild(emptyNote('No summary for this table.'));
       }
+      var fnote = '';
+      if (gp && gp.pass) fnote = ' Identity filter on: ' + gl_count(allG, passG) + ' of ' + allG.length + ' groups kept' + (gp.col !== idState(fd).col ? ' (a group is kept when at least half of its cells are, by ' + gp.col + ')' : '') + '.';
+      else if (gp) fnote = ' Identity filter on, but this table\u2019s groups match no metadata column, so it is not filtered.';
       var lfcCut = Math.max(0, +lfcIn.value || 0), pCut = Math.min(1, Math.max(0, +pIn.value || 0));
-      var idx = range(T.n).filter(function (i) { return !cc || String(T.data[cc][i]) === clusterSel.value; });
+      var idx = range(T.n).filter(function (i) { return !cc || (clusterSel.value !== '' && String(T.data[cc][i]) === clusterSel.value); });
+      if (cc && !clusterSel.options.length) {
+        showNote(vBox, 'No group of this table is kept by the identity filter.');
+        info.textContent = '0 genes.' + fnote;
+        if (!view) view = tableView(tblHost, T, { filename: T.id, sort: pc ? [pc, 'asc'] : null });
+        view.setPredicate(function () { return false; });
+        return;
+      }
       if (lc && pc) {
         var V = { lfc: idx.map(function (i) { return T.data[lc][i]; }), p: idx.map(function (i) { return T.data[pc][i]; }), genes: idx.map(function (i) { return gc ? T.data[gc][i] : String(i); }) };
         volcano(vBox, V, { lfcCut: lfcCut, pCut: pCut, labelTop: Math.max(0, +topIn.value || 0), title: (cc ? clusterSel.value + ' — ' : '') + T.label });
       } else showNote(vBox, 'This table has no fold-change / p-value columns; see the table below.');
       var nsig = lc && pc ? idx.filter(function (i) { var p = T.data[pc][i], l = T.data[lc][i]; return isNum(p) && isNum(l) && p < pCut && Math.abs(l) >= lfcCut; }).length : 0;
-      info.textContent = fmtInt(idx.length) + ' genes in this group, ' + fmtInt(nsig) + ' pass the thresholds' + (T.truncated ? ' (table truncated in the report to the strongest rows; see the results folder for the full file)' : '') + '.';
+      info.textContent = fmtInt(idx.length) + ' genes in this group, ' + fmtInt(nsig) + ' pass the thresholds' + (T.truncated ? ' (table truncated in the report to the strongest rows; see the results folder for the full file)' : '') + '.' + fnote;
       if (!view) view = tableView(tblHost, T, { filename: T.id, sort: pc ? [pc, 'asc'] : null });
       view.setPredicate(function (i) { return !cc || String(T.data[cc][i]) === clusterSel.value; });
     };
+    function gl_count(all, pass) { return all.filter(pass).length; }
     [setSel, clusterSel, lfcIn, pIn, topIn].forEach(function (el) { el.addEventListener('change', draw); });
+    var deFilter = identityFilter(function () { draw(); }, function () { return idDatasetOf(tdata(sets[+setSel.value])); });
+    setSel.addEventListener('change', function () { deFilter._render(); });
     root.appendChild(h('div', { class: 'toolbar' }, h('label', { class: 'field' }, 'Result set', setSel), h('label', { class: 'field' }, 'Group', clusterSel),
       h('label', { class: 'field' }, '|log2FC| ≥', lfcIn), h('label', { class: 'field' }, 'adj. p <', pIn), h('label', { class: 'field' }, 'Labels / side', topIn)));
+    if (idDatasetOf(tdata(sets[0]))) root.appendChild(deFilter);
     root.appendChild(h('div', { class: 'grid g-main' }, card('Volcano', 'thresholds update live', h('div', null, vBox, info)),
       h('div', { class: 'stack' }, card('Per-group summary', 'all genes on disk', sumHost), figureCards(figuresOf('de'), 'short'))));
     root.appendChild(h('div', { class: 'mt' }, card('Results table', null, tblHost)));

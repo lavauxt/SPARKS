@@ -41,6 +41,15 @@
 #' @param embed_images Embed the pipeline's PNG / SVG figures as base64.
 #' @param image_budget_mb Total size of embedded images.
 #' @param max_image_mb Largest single image that is embedded.
+#' @param identity_groups Named list of identity groups for the optional
+#'   "Identity filter" of the Clustering and Embedding tabs, e.g.
+#'   \code{list("Myeloid" = c("macroph", "monocyt", "^dc"))}. Each element is one
+#'   or more case-insensitive regular expressions matched against the identity
+#'   names (an invalid regex is compared as a plain name). They are added to
+#'   (and override same-named) the built-in presets.
+#' @param identity_presets Include the built-in groups (Immune cells, Endothelial,
+#'   Fibroblasts / stromal, Epithelial)? The filter itself is always off until the
+#'   user switches it on in the report.
 #' @param bundle Optional pre-read [sparks_read_results()] bundle.
 #' @param quiet Suppress progress messages.
 #' @return \code{output_file}, invisibly.
@@ -58,6 +67,7 @@ sparks_report <- function(results_dir,
                           title = NULL, max_cells = 20000L, max_genes = 60L,
                           max_table_rows = 3000L, embed_images = TRUE,
                           image_budget_mb = 25, max_image_mb = 1.5,
+                          identity_groups = NULL, identity_presets = TRUE,
                           bundle = NULL, quiet = FALSE) {
   missing_pkgs <- .report_missing_packages()
   if (length(missing_pkgs)) {
@@ -121,6 +131,7 @@ sparks_report <- function(results_dir,
     kind_labels = as.list(.KIND_LABELS),
     summary = .report_summary(bundle, datasets, tables),
     settings = .report_settings(bundle$config),
+    identity_groups = .identity_groups(identity_groups, identity_presets),
     qc = .report_qc(bundle),
     notes = .report_notes(bundle, out_dir),
     datasets = lapply(datasets$datasets, `[[`, "head"),
@@ -1190,5 +1201,39 @@ sparks_report <- function(results_dir,
     out$embed_images <- rep$embed_images
   }
   if (is.character(rep$title) && length(rep$title) == 1L && nzchar(rep$title)) out$title <- rep$title
+  if (is.logical(rep$identity_presets) && length(rep$identity_presets) == 1L && !is.na(rep$identity_presets)) {
+    out$identity_presets <- rep$identity_presets
+  }
+  if (is.list(rep$identity_groups) && length(rep$identity_groups)) out$identity_groups <- rep$identity_groups
   out
+}
+
+# Built-in identity groups for the report's optional identity filter. Case-insensitive
+# regular expressions matched against identity names (SingleR labels, cell_type, ...).
+.IDENTITY_PRESETS <- list(
+  "Immune cells" = c(
+    "\\b(t|b|nk|nkt|dc|cdc|pdc|treg)[ _-]?cells?\\b", "\\bnk\\b", "\\bnkt\\b", "\\btreg",
+    "\\bcd[48]\\b", "lymph", "macroph", "monocyt", "neutrophil", "granulocyt", "eosinophil",
+    "^(t|b|nk|dc|pdc|mono)$", "basophil", "\\bmast\\b", "dendritic", "plasma", "microglia", "kupffer", "myeloid", "\\bilc",
+    "langerhans", "osteoclast", "immune", "leuko", "\\bmono(cytes?)?\\b", "\\bmacs?\\b"),
+  "Endothelial" = c("endotheli", "\\bl?ecs?\\b", "lymphatic"),
+  "Fibroblasts / stromal" = c("fibroblast", "stromal", "mesenchym", "pericyte", "smooth[ _-]?muscle",
+                              "myofibro", "\\bsmcs?\\b"),
+  "Epithelial" = c("epitheli", "keratinocyte", "hepatocyte", "enterocyte", "goblet", "alveolar",
+                   "\\bat[12]\\b", "\\bclub\\b", "ciliated", "luminal", "\\btuft\\b"))
+
+# Presets + user groups -> a named list of character vectors (JSON object in the
+# report). User entries override a preset of the same name; malformed entries are
+# dropped rather than failing the report.
+.identity_groups <- function(groups = NULL, presets = TRUE) {
+  out <- if (isTRUE(presets)) .IDENTITY_PRESETS else list()
+  if (is.list(groups) && length(groups) && !is.null(names(groups))) {
+    for (nm in names(groups)) {
+      pats <- as.character(unlist(groups[[nm]], use.names = FALSE))
+      pats <- pats[!is.na(pats) & nzchar(pats)]
+      if (is.na(nm) || !nzchar(nm) || !length(pats)) next
+      out[[nm]] <- pats
+    }
+  }
+  lapply(out, .arr)
 }

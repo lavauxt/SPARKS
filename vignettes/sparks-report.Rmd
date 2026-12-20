@@ -63,8 +63,8 @@ there, drawn on demand.
 |---|---|
 | Overview | Headline numbers, overview figures, top markers, run details, jump links |
 | QC | Per-sample QC, doublets, barcode diagnostics, violins and scatters |
-| Clustering | Elbow and PCA plots, cluster UMAP with a lasso selection, legend toggles |
-| Embedding | Any embedding coloured by a metadata column or a gene, with lasso selection |
+| Clustering | Elbow and PCA plots, cluster UMAP with a lasso selection, legend toggles, optional identity filter |
+| Embedding | Any embedding coloured by a metadata column or a gene, with lasso selection and the optional identity filter |
 | Genes | Violin and dot plots for the embedded genes |
 | Correlation | Gene-gene matrices, scatter plots and the pipeline correlation tables |
 | Markers & DE | Marker and DE tables, live volcano plot, per-group summaries |
@@ -88,11 +88,51 @@ report:
   max_table_rows:  3000    # rows kept per table (files on disk are never truncated)
   embed_images:    true
   image_budget_mb: 25
+  identity_presets: true   # built-in identity groups (Immune cells, ...)
+  identity_groups:         # own groups: case-insensitive regexes on identity names
+    Myeloid: [macroph, monocyt, "^dc"]
 ```
 
 Lower `max_cells` and `max_genes` to shrink the file; with the lazy layout the
 cost of opening a tab depends on what is on screen, not on how much the tab
 contains.
+
+## Filtering by identity
+
+The Clustering and Embedding tabs carry a collapsed **Identity filter** panel. It
+is **off by default**: until you tick *Filter by identity* (or click a group), every
+cell is shown.
+
+* Pick the identity column (SingleR labels, `cell_type`, clusters, any categorical
+  metadata). Every identity is listed with its cell count; click one to hide or
+  show it.
+* **Groups** keep only a family of identities in one click. Built in:
+  *Immune cells*, *Endothelial*, *Fibroblasts / stromal* and *Epithelial*. A group
+  button lists the identities it matched in the current column and is hidden when
+  it matches none. **Shift-click** adds a group to, or removes it from, the
+  current selection.
+* Add or override groups with regular expressions (case-insensitive, matched
+  against the identity names), either in the configuration or in the call:
+
+```{r, eval=FALSE}
+sparks_report("results",
+              identity_groups = list(Myeloid = c("macroph", "monocyt", "^dc")),
+              identity_presets = TRUE)   # FALSE: only your own groups
+```
+
+* *Save ticked identities as a group* creates a group for the current session.
+* When the filter is on, the cluster UMAP, the PCA scatter, the cluster-size bars,
+  the embedding, the legends, the cluster labels and the lasso breakdowns use only
+  the kept cells. The filter is kept per dataset and shared by both tabs, and it
+  acts on the cells embedded in the report (the down-sampled panel); the files and
+  tables on disk are not changed.
+* The **Markers & DE** tab has the same panel. Differential-expression tables are
+  precomputed per group, so nothing is re-tested: the filter removes the groups it
+  excludes from the group menu, the volcano plot, the results table and the
+  per-group summary. A table whose groups are identities of the filter column is
+  filtered by name; a table whose groups are clusters (while you filter on cell
+  types) keeps a cluster when at least half of its cells are kept. A table whose
+  groups match no metadata column is left unfiltered, and the page says so.
 
 ## Checking a report in a browser
 
