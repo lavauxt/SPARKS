@@ -233,6 +233,23 @@ gene_signatures:
 # ── Main groupings (null = auto: seurat_clusters + singler label_cols) ─────────
 groupings_main: ~
 
+# ── Cell filter (whole analysis) ───────────────────────────────────────────────
+# Drops (mode "exclude") or keeps only (mode "keep") the cells whose annotation
+# label matches, after SingleR and before escape / DEG / plots. Off by default.
+# "@immune" = every immune main label (T, B, NK, ILC, DC, macrophages, monocytes,
+# granulocytes, mast cells, microglia, plasma cells, ...; exact, case-insensitive);
+# other entries are exact names (exact_match: true) or regular expressions.
+# recluster: re-run SCTransform / PCA / clustering / UMAP on the cells that remain.
+# Subsets below are cut from the UNfiltered object, so an Immune_cells subset still works.
+filter_cells:
+  run:         false
+  mode:        "exclude"               # exclude | keep
+  match_col:   "singleR_labels_main"
+  pattern:     ["@immune"]             # e.g. ["@immune", "Erythrocytes"]
+  exact_match: true
+  recluster:   true
+  min_cells:   50                      # skip the filter if fewer cells would remain
+
 # ── Subsets ────────────────────────────────────────────────────────────────────
 #subsets:
 #  - display_name:  "T_Cells"

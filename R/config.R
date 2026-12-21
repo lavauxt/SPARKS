@@ -267,6 +267,27 @@ load_pipeline_config <- function(base_config_path, override_config_path = NULL) 
   cfg$labeling$marker_positive_threshold <- cfg$labeling$marker_positive_threshold %||% 0.1
   cfg$subsets            <- cfg$subsets            %||% list()
 
+  # filter_cells: exclude (or keep only) the cells with given annotation labels,
+  # e.g. drop the immune cells from the whole analysis. Off unless run: true.
+  fc <- cfg$filter_cells %||% list()
+  fc$run         <- isTRUE(fc$run)
+  fc$mode        <- fc$mode        %||% "exclude"
+  fc$match_col   <- fc$match_col   %||% "singleR_labels_main"
+  fc$pattern     <- fc$pattern     %||% "@immune"
+  fc$exact_match <- fc$exact_match %||% TRUE
+  fc$recluster   <- fc$recluster   %||% TRUE
+  fc$min_cells   <- fc$min_cells   %||% 50L
+  if (!fc$mode %in% c("exclude", "keep")) {
+    stop("filter_cells$mode must be 'exclude' or 'keep'.", call. = FALSE)
+  }
+  if (!is.character(fc$match_col) || length(fc$match_col) != 1L || !nzchar(fc$match_col)) {
+    stop("filter_cells$match_col must be one metadata column name.", call. = FALSE)
+  }
+  if (fc$run && !length(unlist(fc$pattern))) {
+    stop("filter_cells$pattern must list at least one label (or \"@immune\").", call. = FALSE)
+  }
+  cfg$filter_cells <- fc
+
   if (is.null(cfg$genes)) cfg$genes <- list()
   cfg$genes$genes_to_plot <- cfg$genes$genes_to_plot %||% NULL
   cfg$genes$corr_genes_x  <- cfg$genes$corr_genes_x  %||% NULL

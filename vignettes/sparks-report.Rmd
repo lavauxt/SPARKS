@@ -97,6 +97,25 @@ Lower `max_cells` and `max_genes` to shrink the file; with the lazy layout the
 cost of opening a tab depends on what is on screen, not on how much the tab
 contains.
 
+## Filtering cells in the pipeline
+
+The identity filter below only changes what the report displays. To remove cells
+from the analysis itself, use `filter_cells` in the configuration (off by default):
+
+```yaml
+filter_cells:
+  run: true
+  mode: "exclude"            # exclude | keep
+  match_col: "singleR_labels_main"
+  pattern: ["@immune"]       # every immune main label; add names or regexes
+  exact_match: true
+  recluster: true            # re-cluster what remains
+```
+
+It runs after SingleR and before pathway scoring, DEG and plots, so everything
+downstream (and the report) describes the remaining cells. `subsets` are cut from
+the unfiltered object, so an `Immune_cells` subset can be run alongside it.
+
 ## Filtering by identity
 
 The Clustering and Embedding tabs carry a collapsed **Identity filter** panel. It

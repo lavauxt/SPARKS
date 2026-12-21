@@ -452,6 +452,26 @@ re-clustering, and sub-population profiling.
       genes: ["Ccl19", "Cxcl13"]         # Subpopulation targeted gene expression tracking set
       label_rules: []                    # Optional rule modifiers
 ```
+*  Whole-analysis cell filter (filter_cells)
+Optional, off by default. After SingleR and before escape / DEG / plots, drops
+(`mode: exclude`) or keeps only (`mode: keep`) the cells whose annotation label
+matches, e.g. to remove the immune cells from the whole analysis. The pattern
+token `"@immune"` stands for every immune main label (T, B, NK, ILC, DC,
+macrophages, monocytes, granulocytes, mast cells, microglia, plasma cells, ...;
+exact, case-insensitive); other entries are exact names (`exact_match: true`) or
+regular expressions. `recluster: true` re-runs SCTransform / PCA / clustering on
+the remaining cells. `subsets` are cut from the unfiltered object, so an
+immune-cell subset still works next to an exclude-immune filter.
+```
+  filter_cells:
+    run: true
+    mode: "exclude"                  # exclude | keep
+    match_col: "singleR_labels_main"
+    pattern: ["@immune"]             # add names / regexes: ["@immune", "Erythrocytes"]
+    exact_match: true
+    recluster: true
+    min_cells: 50                    # skip the filter if fewer cells would remain
+```
 *  Interactive Report (report)
 Optional. Sizes the unified HTML report; every key has a default (see
 [The unified HTML report](#the-unified-html-report)).

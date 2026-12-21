@@ -256,6 +256,15 @@ sparks <- function(base_config_path, override_config_path = NULL, sample_metadat
       singler_cfg    = cfg$singler
     )
 
+    # Subsets are cut from the unfiltered object, so an "exclude immune cells"
+    # filter for the main analysis does not empty an Immune_cells subset.
+    subset_source <- NULL
+    if (isTRUE(cfg$filter_cells$run)) {
+      if (length(cfg$subsets)) subset_source <- merged_obj
+      merged_obj <- .apply_cell_filter(merged_obj, cfg, regress_vars = regress_vars)
+      save_cell_counts(merged_obj, paste0("after_cell_filter_", comp_group), dirs$qc)
+    }
+
     escape_gene_sets <- NULL
     if (isTRUE(cfg$escape$run)) {
       if (!is.null(escape_gene_set_cache)) {
@@ -298,7 +307,7 @@ sparks <- function(base_config_path, override_config_path = NULL, sample_metadat
 
     for (s in cfg$subsets) {
       safe_run(
-        .run_subset(main_obj = merged_obj, subset_cfg = s,
+        .run_subset(main_obj = subset_source %||% merged_obj, subset_cfg = s,
                     base_dir = cfg$pipeline$results_dir,
                     suffix   = comp_group, cfg = cfg,
                     gsea_pathway_cache = gsea_pathway_cache),
@@ -307,7 +316,7 @@ sparks <- function(base_config_path, override_config_path = NULL, sample_metadat
     }
 
     .save_rdata(merged_obj, dirs$rdata, paste0("Merged_", comp_group))
-    rm(merged_obj); gc()
+    rm(merged_obj, subset_source); gc()
   }
 
   writeLines(utils::capture.output(utils::sessionInfo()), layout$session_info)
@@ -756,16 +765,98 @@ run_grouping_analysis <- function(seurat_obj, group_col, file_prefix,
   }
 }
 
+# Annotation labels counted as immune by the "@immune" pattern token: the main
+# labels of ImmGenData / MouseRNAseqData / HumanPrimaryCellAtlasData / Blueprint /
+# Monaco references. Matched exactly, ignoring case; labels that are not in the
+# data are simply never hit.
+.IMMUNE_LABELS <- c(
+  "T cells", "T_cells", "CD4+ T cells", "CD8+ T cells", "Tregs", "Tgd", "NKT",
+  "B cells", "B_cell", "B cells, pro", "Plasma cells", "Plasma_cell",
+  "NK cells", "NK_cell", "ILC", "DC", "pDCs", "Dendritic cells",
+  "Macrophages", "Macrophage", "Monocytes", "Monocyte", "Myeloid cells",
+  "Neutrophils", "Neutrophil", "Granulocytes", "Eosinophils", "Basophils",
+  "Mast cells", "Microglia", "Lymphocytes")
+
+# Which metadata values does `pattern` select? "@immune" expands to .IMMUNE_LABELS
+# (exact, case-insensitive); other entries follow `exact` (exact names, else
+# case-insensitive regular expressions) -- the rule .run_subset() always used.
+.match_labels <- function(values, pattern, exact = FALSE) {
+  values  <- as.character(values)
+  pattern <- as.character(unlist(pattern))
+  hit <- rep(FALSE, length(values))
+  if ("@immune" %in% pattern) {
+    hit <- tolower(values) %in% tolower(.IMMUNE_LABELS)
+    pattern <- setdiff(pattern, "@immune")
+    if (!length(pattern)) return(hit)
+  }
+  hit | if (isTRUE(exact)) {
+    values %in% pattern
+  } else {
+    grepl(paste(pattern, collapse = "|"), values, ignore.case = TRUE)
+  }
+}
+
+# Keep `idx` cells of `obj` and re-run the normalisation / clustering on them.
+.subset_and_recluster <- function(obj, idx, dims, cfg, vars_to_regress = NULL) {
+  sub_obj <- subset(obj, cells = colnames(obj)[idx])
+  Seurat::DefaultAssay(sub_obj) <- "RNA"
+  sub_obj <- SeuratObject::JoinLayers(sub_obj)
+  layers <- tryCatch(SeuratObject::Layers(sub_obj[["RNA"]]), error = function(e) character(0))
+  if (!"data" %in% layers && "counts" %in% layers) {
+    message("   [INFO] RNA 'data' layer absent in subset; running NormalizeData.")
+    sub_obj <- Seurat::NormalizeData(sub_obj, assay = "RNA", verbose = FALSE)
+  }
+  args <- list(sub_obj,
+    dims_pca = dims, resolution = cfg$processing$cluster_resolution,
+    npcs = cfg$processing$npcs, seed = cfg$processing$seed, split_by = "orig.ident",
+    prep_sct_findmarkers = isTRUE(cfg$processing$prep_sct_findmarkers),
+    run_tsne = isTRUE(cfg$processing$run_tsne), tsne_perplexity = cfg$processing$tsne_perplexity)
+  if (!is.null(vars_to_regress)) args$vars_to_regress <- vars_to_regress
+  do.call(run_seurat_processing, args)
+}
+
+# filter_cells: drop (mode "exclude") or keep (mode "keep") the cells whose
+# annotation label matches the pattern -- e.g. exclude the immune cells from the
+# whole analysis. Runs after SingleR (labels are per cell, so they stay valid) and
+# before escape / DEG / plots; optionally re-clusters what is left.
+.apply_cell_filter <- function(obj, cfg, regress_vars = NULL) {
+  f <- cfg$filter_cells
+  col <- f$match_col
+  if (!col %in% colnames(obj@meta.data)) {
+    message("   [SKIP filter_cells] metadata column '", col, "' not found (available: ",
+            paste(utils::head(colnames(obj@meta.data), 30L), collapse = ", "), ").")
+    return(obj)
+  }
+  hit  <- .match_labels(obj@meta.data[[col]], f$pattern, f$exact_match)
+  hit[is.na(hit)] <- FALSE
+  keep <- if (identical(f$mode, "keep")) hit else !hit
+  removed <- table(as.character(obj@meta.data[[col]])[!keep], useNA = "ifany")
+  message("   [filter_cells] mode = ", f$mode, ", ", col, " ~ ",
+          paste(as.character(unlist(f$pattern)), collapse = ", "), ": keeping ",
+          sum(keep), " of ", length(keep), " cells.")
+  if (length(removed)) {
+    message("   [filter_cells] removed: ", paste(names(removed), as.integer(removed), sep = " = ", collapse = "; "))
+  }
+  if (all(keep)) return(obj)
+  if (sum(keep) < max(10L, cfg$filter_cells$min_cells)) {
+    message("   [SKIP filter_cells] only ", sum(keep), " cells would remain (min: ",
+            max(10L, cfg$filter_cells$min_cells), "); the full object is kept.")
+    return(obj)
+  }
+  if (isTRUE(f$recluster)) {
+    message("   [filter_cells] re-clustering the remaining cells.")
+    .subset_and_recluster(obj, keep, cfg$processing$pca_dims, cfg, vars_to_regress = regress_vars)
+  } else {
+    subset(obj, cells = colnames(obj)[keep])
+  }
+}
+
 .run_subset <- function(main_obj, subset_cfg, base_dir, suffix, cfg,
                         gsea_pathway_cache = NULL) {
   message("\n=== Subset: ", subset_cfg$display_name, " ===")
 
   match_data <- as.character(main_obj@meta.data[[subset_cfg$match_col]])
-  idx <- if (isTRUE(subset_cfg$exact_match)) {
-    match_data %in% subset_cfg$pattern
-  } else {
-    grepl(paste(subset_cfg$pattern, collapse = "|"), match_data, ignore.case = TRUE)
-  }
+  idx <- .match_labels(match_data, subset_cfg$pattern, subset_cfg$exact_match)
 
   if (sum(idx) < cfg$labeling$min_subset_cells) {
     message("   [SKIP] Only ", sum(idx), " cells (min: ",
@@ -774,33 +865,13 @@ run_grouping_analysis <- function(seurat_obj, group_col, file_prefix,
   }
   message("   Cells selected: ", sum(idx))
 
-  sub_obj <- subset(main_obj, cells = colnames(main_obj)[idx])
-  Seurat::DefaultAssay(sub_obj) <- "RNA"
-  sub_obj <- SeuratObject::JoinLayers(sub_obj)
-  available_subset_layers <- tryCatch(
-    SeuratObject::Layers(sub_obj[["RNA"]]),
-    error = function(e) character(0)
-  )
-  if (!"data" %in% available_subset_layers && "counts" %in% available_subset_layers) {
-    message("   [INFO] RNA 'data' layer absent in subset; running NormalizeData.")
-    sub_obj <- Seurat::NormalizeData(sub_obj, assay = "RNA", verbose = FALSE)
-  }
   pca_dims_sub <- if (!is.null(subset_cfg$pca_dims_from) &&
                        !is.null(subset_cfg$pca_dims_to)) {
     seq.int(subset_cfg$pca_dims_from, subset_cfg$pca_dims_to)
   } else {
     subset_cfg$pca_dims %||% cfg$processing$pca_dims
   }
-
-  sub_obj <- run_seurat_processing(sub_obj,
-    dims_pca   = pca_dims_sub,
-    resolution = cfg$processing$cluster_resolution,
-    npcs       = cfg$processing$npcs,
-    seed       = cfg$processing$seed,
-    split_by   = "orig.ident",
-    prep_sct_findmarkers = isTRUE(cfg$processing$prep_sct_findmarkers),
-    run_tsne = isTRUE(cfg$processing$run_tsne),
-    tsne_perplexity = cfg$processing$tsne_perplexity)
+  sub_obj <- .subset_and_recluster(main_obj, idx, pca_dims_sub, cfg)
 
   singler_names <- cfg$singler$label_names[
     cfg$singler$label_names %in% colnames(sub_obj@meta.data)]
@@ -826,7 +897,7 @@ run_grouping_analysis <- function(seurat_obj, group_col, file_prefix,
   run_analysis_unit(seurat_obj = sub_obj, display_name = subset_cfg$display_name,
                     groupings  = groupings, genes_list = sub_genes,
                     base_dir   = base_dir, suffix = suffix,
-                    deg_color  = subset_cfg$deg_color, cfg = cfg,
+                    deg_color  = subset_cfg$deg_color %||% subset_cfg$color, cfg = cfg,
                     gsea_pathway_cache = gsea_pathway_cache)
 
   if (length(sub_genes) > 0) {
