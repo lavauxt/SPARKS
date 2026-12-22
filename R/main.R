@@ -870,6 +870,8 @@ run_grouping_analysis <- function(seurat_obj, group_col, file_prefix,
 
   match_data <- as.character(main_obj@meta.data[[subset_cfg$match_col]])
   idx <- .match_labels(match_data, subset_cfg$pattern, subset_cfg$exact_match)
+  # exclude: true takes every cell EXCEPT the matched ones (e.g. all minus immune).
+  if (isTRUE(subset_cfg$exclude)) idx <- !idx
 
   if (sum(idx) < cfg$labeling$min_subset_cells) {
     message("   [SKIP] Only ", sum(idx), " cells (min: ",

@@ -452,6 +452,17 @@ re-clustering, and sub-population profiling.
       genes: ["Ccl19", "Cxcl13"]         # Subpopulation targeted gene expression tracking set
       label_rules: []                    # Optional rule modifiers
 ```
+To get all cells minus a population as its own result, add `exclude: true` to a
+subset; it then takes every cell that does **not** match `pattern`:
+```
+  subsets:
+    - display_name: "Non_immune_cells"
+      match_col: "singleR_labels_main"
+      pattern: ["@immune"]
+      exclude: true
+      type_col: "non_immune_type"
+      label_rules: []
+```
 *  Whole-analysis cell filter (filter_cells)
 Optional, off by default. After SingleR and before escape / DEG / plots, drops
 (`mode: exclude`) or keeps only (`mode: keep`) the cells whose annotation label
