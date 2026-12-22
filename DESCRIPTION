@@ -54,6 +54,7 @@ Imports:
     yaml,
     scProportionTest,
     future,
+    BiocParallel,
     ggrepel,
     tidyr,
     stringr,

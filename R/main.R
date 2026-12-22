@@ -52,8 +52,9 @@ sparks <- function(base_config_path, override_config_path = NULL, sample_metadat
       stop("The 'future' package is required for parallelization. Please run: install.packages('future')")
     }
 
-    message("   [Parallelization] Setting up ", cfg$parallel$workers,
-            " workers using strategy: ", cfg$parallel$strategy)
+    par_set <- .parallel_settings(cfg$parallel)
+    message("   [Parallelization] Setting up ", par_set$workers,
+            " workers using strategy: ", par_set$strategy)
 
     previous_plan <- future::plan()
     previous_max_size <- getOption("future.globals.maxSize")
@@ -65,7 +66,7 @@ sparks <- function(base_config_path, override_config_path = NULL, sample_metadat
     on.exit({
       message("   [Parallelization] Restored previous future plan and global-size option.")
     }, add = TRUE)
-    future::plan(strategy = cfg$parallel$strategy, workers = cfg$parallel$workers)
+    future::plan(strategy = par_set$strategy, workers = par_set$workers)
     options(future.globals.maxSize = cfg$parallel$max_size_gb * 1024^3)
   }
 
@@ -253,14 +254,19 @@ sparks <- function(base_config_path, override_config_path = NULL, sample_metadat
       species_target = cfg$pipeline$species_target,
       ref_celldex1   = cfg$species$ref_primary,
       ref_celldex2   = cfg$species$ref_secondary,
-      singler_cfg    = cfg$singler
+      singler_cfg    = cfg$singler,
+      BPPARAM        = .bp_param(cfg$parallel)
     )
 
     # Subsets are cut from the unfiltered object, so an "exclude immune cells"
     # filter for the main analysis does not empty an Immune_cells subset.
+    # Kept on disk, not in RAM, until the subsets are run.
     subset_source <- NULL
     if (isTRUE(cfg$filter_cells$run)) {
-      if (length(cfg$subsets)) subset_source <- merged_obj
+      if (length(cfg$subsets)) {
+        subset_source <- tempfile("sparks_unfiltered_", fileext = ".rds")
+        saveRDS(merged_obj, subset_source, compress = FALSE)
+      }
       merged_obj <- .apply_cell_filter(merged_obj, cfg, regress_vars = regress_vars)
       save_cell_counts(merged_obj, paste0("after_cell_filter_", comp_group), dirs$qc)
     }
@@ -305,9 +311,16 @@ sparks <- function(base_config_path, override_config_path = NULL, sample_metadat
       gsea_pathway_cache = gsea_pathway_cache
     )
 
+    # Swap the filtered object for the unfiltered one: only one is held at a time.
+    if (!is.null(subset_source)) {
+      rm(merged_obj); gc()
+      merged_obj <- readRDS(subset_source)
+      unlink(subset_source)
+    }
+
     for (s in cfg$subsets) {
       safe_run(
-        .run_subset(main_obj = subset_source %||% merged_obj, subset_cfg = s,
+        .run_subset(main_obj = merged_obj, subset_cfg = s,
                     base_dir = cfg$pipeline$results_dir,
                     suffix   = comp_group, cfg = cfg,
                     gsea_pathway_cache = gsea_pathway_cache),
@@ -316,7 +329,7 @@ sparks <- function(base_config_path, override_config_path = NULL, sample_metadat
     }
 
     .save_rdata(merged_obj, dirs$rdata, paste0("Merged_", comp_group))
-    rm(merged_obj, subset_source); gc()
+    rm(merged_obj); gc()
   }
 
   writeLines(utils::capture.output(utils::sessionInfo()), layout$session_info)

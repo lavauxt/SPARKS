@@ -233,6 +233,18 @@ gene_signatures:
 # ── Main groupings (null = auto: seurat_clusters + singler label_cols) ─────────
 groupings_main: ~
 
+# ── Parallelization ────────────────────────────────────────────────────────────
+# Uses the 'future' package (Seurat steps) and BiocParallel (SingleR). Windows
+# cannot fork, so "multisession" (separate R processes) is used there and in
+# RStudio / Positron; "multicore" is switched to it automatically when unsupported.
+# Each worker holds a copy of the data: lower `workers` if memory runs short.
+# workers: a number, or "auto" = available cores - 1 (max 8).
+parallel:
+  enable:      false            # true is faster but each worker copies the data (much more RAM)
+  strategy:    "multisession"   # multisession | multicore | sequential
+  workers:     2                # or "auto"; raise only if RAM allows
+  max_size_gb: 8                # future.globals.maxSize; raise on "exceeds maximum allowed size"
+
 # ── Cell filter (whole analysis) ───────────────────────────────────────────────
 # Drops (mode "exclude") or keeps only (mode "keep") the cells whose annotation
 # label matches, after SingleR and before escape / DEG / plots. Off by default.

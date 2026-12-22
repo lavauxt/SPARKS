@@ -472,6 +472,20 @@ immune-cell subset still works next to an exclude-immune filter.
     recluster: true
     min_cells: 50                    # skip the filter if fewer cells would remain
 ```
+*  Parallelization (parallel)
+Speeds up the Seurat steps (future) and SingleR (BiocParallel). Windows cannot
+fork, so `multisession` (separate R processes, also the safe choice in RStudio /
+Positron) is used; `multicore` is switched to it automatically where unsupported,
+and SingleR gets a `SnowParam` back-end on Windows. `workers: "auto"` means
+available cores minus one (at most 8). Every worker holds a copy of the data, so
+lower `workers` if memory runs short. Install `presto` for much faster markers.
+```
+  parallel:
+    enable: false                    # true is faster but needs much more RAM
+    strategy: "multisession"         # multisession | multicore | sequential
+    workers: 2                       # or "auto"
+    max_size_gb: 8                   # future.globals.maxSize
+```
 *  Interactive Report (report)
 Optional. Sizes the unified HTML report; every key has a default (see
 [The unified HTML report](#the-unified-html-report)).

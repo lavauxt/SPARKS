@@ -380,3 +380,37 @@ get_junk_pattern <- function(species = "Mouse") {
   obj <- do.call(merge, merge_args)
   SeuratObject::JoinLayers(obj)
 }
+
+# ── Parallel settings (Windows-safe) ──────────────────────────────────────────
+# Windows cannot fork, and forking is unsafe inside RStudio / Positron: a
+# "multicore" strategy there falls back to "multisession" (separate R processes).
+# workers: a number, or "auto" = available cores - 1 (at least 1, at most 8).
+.parallel_settings <- function(par) {
+  strategy <- par$strategy %||% "multisession"
+  if (identical(strategy, "multicore") && !isTRUE(future::supportsMulticore())) {
+    message("   [Parallelization] 'multicore' is not supported here (Windows or RStudio); ",
+            "using 'multisession'.")
+    strategy <- "multisession"
+  }
+  w <- par$workers %||% 4L
+  if (identical(tolower(as.character(w)), "auto")) {
+    w <- max(1L, min(8L, as.integer(future::availableCores()) - 1L))
+  }
+  w <- suppressWarnings(as.integer(w))
+  if (is.na(w) || w < 1L) w <- 1L
+  list(strategy = strategy, workers = w)
+}
+
+# BiocParallel back-end for the Bioconductor steps (SingleR): SnowParam
+# (separate processes) on Windows or where forking is unsafe, MulticoreParam
+# elsewhere, SerialParam when parallel$enable is false or one worker.
+.bp_param <- function(par) {
+  if (!isTRUE(par$enable) || !requireNamespace("BiocParallel", quietly = TRUE)) return(NULL)
+  ps <- .parallel_settings(par)
+  if (ps$workers <= 1L) return(BiocParallel::SerialParam())
+  if (identical(.Platform$OS.type, "windows") || !isTRUE(future::supportsMulticore())) {
+    BiocParallel::SnowParam(workers = ps$workers, progressbar = FALSE)
+  } else {
+    BiocParallel::MulticoreParam(workers = ps$workers, progressbar = FALSE)
+  }
+}

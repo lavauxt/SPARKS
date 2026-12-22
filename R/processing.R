@@ -980,7 +980,7 @@ label_cells_by_markers <- function(seurat_obj, new_col_name, rules,
 #' @return Seurat object with annotation metadata.
 #' @export
 run_singler_annotation <- function(seurat_obj, species_target, ref_celldex1, ref_celldex2,
-                                    singler_cfg,
+                                    singler_cfg, BPPARAM = NULL,
                                     reference_loader = function(name) {
                                       do.call(getExportedValue("celldex", name),
                                               args = list())
@@ -999,18 +999,20 @@ run_singler_annotation <- function(seurat_obj, species_target, ref_celldex1, ref
 
   unassigned <- singler_cfg$unassigned_label
   min_cells  <- singler_cfg$min_cells_per_group
+  # BiocParallel back-end for SingleR (NULL = SingleR's own serial default).
+  sr_extra <- if (is.null(BPPARAM)) list() else list(BPPARAM = BPPARAM)
 
   for (lt in singler_cfg$labels) {
     message("   SingleR: ", lt$name)
 
     sr1 <- if (!is.null(ref_primary)) safe_run(
-      SingleR::SingleR(test   = sr_data, ref = ref_primary,
-                       labels = ref_primary[[lt$ref_field]]),
+      do.call(SingleR::SingleR, c(list(test = sr_data, ref = ref_primary,
+                                       labels = ref_primary[[lt$ref_field]]), sr_extra)),
       label = paste0("SingleR primary (", lt$name, ")")
     ) else NULL
     sr2 <- if (!is.null(ref_secondary)) safe_run(
-      SingleR::SingleR(test   = sr_data, ref = ref_secondary,
-                       labels = ref_secondary[[lt$ref_field]]),
+      do.call(SingleR::SingleR, c(list(test = sr_data, ref = ref_secondary,
+                                       labels = ref_secondary[[lt$ref_field]]), sr_extra)),
       label = paste0("SingleR secondary (", lt$name, ")")
     ) else NULL
 
